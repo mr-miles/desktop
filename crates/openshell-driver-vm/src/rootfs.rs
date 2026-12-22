@@ -1485,6 +1485,66 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn debugfs_cat(image: &Path, guest_path: &str) -> String {
+        let output = e2fs_command("debugfs")
+            .expect("debugfs")
+            .arg("-R")
+            .arg(format!("cat \"{guest_path}\""))
+            .arg(image)
+            .output()
+            .expect("run debugfs");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn write_rootfs_image_tree_creates_ancestors_directories_and_files() {
+        if e2fs_command("debugfs").is_err() {
+            return;
+        }
+
+        let dir = unique_temp_dir();
+        let source = dir.join("source");
+        let image = dir.join("overlay.ext4");
+        fs::create_dir_all(source.join("upper")).expect("create upperdir");
+        create_ext4_image_from_dir_with_size(&source, &image, 64 * 1024 * 1024)
+            .expect("create ext4 image");
+        let host = dir.join("host file.txt");
+        fs::write(&host, "provisioned\n").expect("write host file");
+
+        write_rootfs_image_tree(
+            &image,
+            "/upper/.stage/gen",
+            &[
+                ("0".to_string(), Some(host.clone())),
+                ("1".to_string(), None),
+                ("1/sub dir".to_string(), None),
+                ("1/sub dir/f".to_string(), Some(host)),
+            ],
+        )
+        .expect("write tree");
+
+        assert!(ext4_image_has_directory(&image, "/upper/.stage/gen/1/sub dir").unwrap());
+        assert_eq!(debugfs_cat(&image, "/upper/.stage/gen/0"), "provisioned\n");
+        assert_eq!(
+            debugfs_cat(&image, "/upper/.stage/gen/1/sub dir/f"),
+            "provisioned\n"
+        );
+
+        // A second generation beside the first reuses the existing ancestors.
+        write_rootfs_image_tree(&image, "/upper/.stage/gen2", &[]).expect("second generation");
+        // The same generation twice, or a missing host file, is an error.
+        assert!(write_rootfs_image_tree(&image, "/upper/.stage/gen", &[]).is_err());
+        let error = write_rootfs_image_tree(
+            &image,
+            "/upper/.stage/gen3",
+            &[("0".to_string(), Some(dir.join("missing")))],
+        )
+        .unwrap_err();
+        assert!(error.contains("debugfs batch failed"), "{error}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sandbox_guest_user_ids_reads_existing_sandbox_user() {
         let dir = unique_temp_dir();

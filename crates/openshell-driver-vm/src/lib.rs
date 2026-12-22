@@ -34,6 +34,8 @@ mod runtime;
 #[cfg(feature = "compute-driver")]
 mod sandbox_binary;
 #[cfg(feature = "compute-driver")]
+pub mod sandbox_storage;
+#[cfg(feature = "compute-driver")]
 pub mod settings;
 #[cfg(feature = "compute-driver")]
 mod shared;

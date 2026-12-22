@@ -15025,6 +15025,146 @@ while :; do sleep 0.05; done"#,
         driver
     }
 
+    fn sandbox_with_driver_config(json: serde_json::Value) -> Sandbox {
+        let serde_json::Value::Object(object) = json else {
+            panic!("driver_config must be an object");
+        };
+        Sandbox {
+            id: "sandbox-123".to_string(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image: "example/image:latest".to_string(),
+                    driver_config: Some(
+                        openshell_core::proto_struct::json_object_to_struct(object).unwrap(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn driver_config_carries_overlay_size_and_files() {
+        let sandbox = sandbox_with_driver_config(serde_json::json!({
+            "overlay_disk_mib": 16384,
+            "files": [
+                {"source": "app.toml", "target": "/etc/app/app.toml", "mode": "0640"},
+                {"source": "seed", "target": "/sandbox/seed", "owner": "root", "refresh": true},
+            ],
+        }));
+        let config = VmSandboxDriverConfig::from_sandbox(&sandbox).unwrap();
+        assert_eq!(config.overlay_disk_mib, Some(16384));
+        assert_eq!(config.files.len(), 2);
+        assert_eq!(config.files[0].mode.as_deref(), Some("0640"));
+        assert_eq!(
+            config.files[1].owner,
+            crate::sandbox_storage::FileOwner::Root
+        );
+        assert!(config.files[1].refresh);
+
+        let typo = sandbox_with_driver_config(serde_json::json!({"overlay_disk_size": 1024}));
+        assert!(VmSandboxDriverConfig::from_sandbox(&typo).is_err());
+    }
+
+    #[test]
+    fn validate_sandbox_bounds_the_requested_overlay_size() {
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.allow_driver_config = true;
+        driver.config.sandbox_storage.max_overlay_disk_mib = 8192;
+
+        let within = sandbox_with_driver_config(serde_json::json!({"overlay_disk_mib": 8192}));
+        driver
+            .validate_sandbox(&within)
+            .expect("size within the limit");
+
+        for mib in [8193_u64, crate::sandbox_storage::MIN_OVERLAY_DISK_MIB - 1] {
+            let sandbox = sandbox_with_driver_config(serde_json::json!({"overlay_disk_mib": mib}));
+            let err = driver
+                .validate_sandbox(&sandbox)
+                .expect_err("size outside the limit");
+            assert_eq!(err.code(), Code::InvalidArgument);
+            assert!(
+                err.message().contains("overlay_disk_mib"),
+                "{}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn validate_sandbox_resolves_files_inside_the_operator_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("app.toml"), "x = 1\n").unwrap();
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.allow_driver_config = true;
+        let request = |source: &str| {
+            sandbox_with_driver_config(serde_json::json!({
+                "files": [{"source": source, "target": "/etc/app/app.toml"}],
+            }))
+        };
+
+        let err = driver
+            .validate_sandbox(&request("app.toml"))
+            .expect_err("files need a configured root");
+        assert!(
+            err.message().contains("OPENSHELL_VM_FILES_ROOT"),
+            "{}",
+            err.message()
+        );
+
+        driver.config.sandbox_storage.files_root = Some(root.path().to_path_buf());
+        driver
+            .validate_sandbox(&request("app.toml"))
+            .expect("a file inside the root");
+        for source in ["missing.toml", "../app.toml", "/etc/passwd"] {
+            let err = driver
+                .validate_sandbox(&request(source))
+                .expect_err("source outside the root or missing");
+            assert_eq!(err.code(), Code::InvalidArgument, "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn requested_overlay_size_overrides_the_driver_default() {
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        // An oversized request must fail before any disk I/O, which shows the
+        // requested size, not the driver default, is the one used.
+        let error = driver
+            .prepare_runtime_overlay(
+                Path::new("/unused"),
+                Path::new("/unused"),
+                Path::new("/unused"),
+                OverlayPreparation::Fresh,
+                None,
+                Some(u64::MAX),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains(&u64::MAX.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn overlay_worker_rejects_a_size_beyond_the_operator_limit() {
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.sandbox_storage.max_overlay_disk_mib = 8192;
+        let request = preparation::OverlayRequest {
+            source_disk: image_cache_root_dir(&driver.config.state_dir).join("image.ext4"),
+            preparation: OverlayPreparation::Fresh,
+            requested_identity: None,
+            overlay_disk_mib: Some(8193),
+        };
+        let wire = serde_json::to_vec(&request).unwrap();
+        let decoded = serde_json::from_slice(&wire).unwrap();
+        let error = driver
+            .prepare_requested_overlay("sandbox-123", decoded)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert!(error.message().contains("8192"), "{}", error.message());
+    }
+
     #[tokio::test]
     async fn stop_targets_the_requested_id_when_two_workspaces_share_a_name() {
         let temp = tempfile::tempdir().unwrap();
