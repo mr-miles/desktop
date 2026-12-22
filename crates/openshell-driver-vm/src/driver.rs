@@ -1085,6 +1085,51 @@ struct VmProcess {
     deleting: bool,
 }
 
+/// A read-only view of one sandbox the driver knows about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxView {
+    pub id: String,
+    pub name: String,
+    pub workspace: String,
+    /// `running` while its VM launcher runs, else `stopped`, `deleting`, or
+    /// the reason of its latest condition (`Starting`, `ProcessExited`, ...).
+    /// Readiness of the workload itself is the gateway's to report.
+    pub state: String,
+    /// The sandbox's directory under the driver's state directory.
+    pub state_dir: PathBuf,
+    /// The VM launcher's process id while one is running.
+    pub launcher_pid: Option<u32>,
+}
+
+impl SandboxView {
+    fn new(
+        snapshot: &Sandbox,
+        state_dir: PathBuf,
+        launcher_pid: Option<u32>,
+        deleting: bool,
+    ) -> Self {
+        let condition = snapshot
+            .status
+            .as_ref()
+            .and_then(|status| status.conditions.first());
+        let state = match condition {
+            _ if deleting => "deleting".to_string(),
+            Some(c) if c.r#type == "Stopped" && c.status == "True" => "stopped".to_string(),
+            _ if launcher_pid.is_some() => "running".to_string(),
+            Some(c) if !c.reason.is_empty() => c.reason.clone(),
+            _ => "unknown".to_string(),
+        };
+        Self {
+            id: snapshot.id.clone(),
+            name: snapshot.name.clone(),
+            workspace: snapshot.workspace.clone(),
+            state,
+            state_dir,
+            launcher_pid,
+        }
+    }
+}
+
 struct SandboxRecord {
     snapshot: Sandbox,
     state_dir: PathBuf,
@@ -3023,6 +3068,41 @@ impl VmDriver {
             task.abort();
         }
         true
+    }
+
+    /// What the driver knows about each sandbox right now.
+    ///
+    /// For read-only observers such as a metrics endpoint. Taking the views
+    /// holds the registry briefly and changes nothing.
+    pub async fn sandbox_views(&self) -> Vec<SandboxView> {
+        let records: Vec<_> = {
+            let registry = self.registry.lock().await;
+            registry
+                .values()
+                .map(|record| {
+                    (
+                        record.snapshot.clone(),
+                        record.state_dir.clone(),
+                        record.process.clone(),
+                        record.deleting,
+                    )
+                })
+                .collect()
+        };
+        let mut views = Vec::with_capacity(records.len());
+        for (snapshot, state_dir, process, deleting) in records {
+            let launcher_pid = match process {
+                Some(process) => process.lock().await.child.id(),
+                None => None,
+            };
+            views.push(SandboxView::new(
+                &snapshot,
+                state_dir,
+                launcher_pid,
+                deleting,
+            ));
+        }
+        views
     }
 
     /// Best-effort removal of the per-driver socket root. VM children are

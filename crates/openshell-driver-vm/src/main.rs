@@ -21,11 +21,12 @@ use listener::{
     shutdown_signal,
 };
 
+/// The VM driver's command line.
 #[derive(Parser, Debug)]
 #[command(name = "openshell-driver-vm")]
 #[command(version = VERSION)]
 #[allow(clippy::struct_excessive_bools)]
-struct Args {
+pub struct Args {
     /// Operator-owned JSON policy; omitted means driver config disabled and labels required.
     #[arg(
         long,
@@ -296,14 +297,48 @@ struct Args {
 
     #[arg(long, hide = true)]
     vm_mount: Vec<String>,
+
+    /// Program the driver runs for every VM and for image preparation, in
+    /// place of its own executable. It receives the same `--internal-run-vm`
+    /// and `--internal-prepare-image` arguments the driver passes itself.
+    #[arg(long, env = "OPENSHELL_VM_LAUNCHER_BIN")]
+    pub launcher_bin: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+impl Args {
+    /// Whether this process is an image-preparation worker, not the driver.
+    ///
+    /// The driver runs its own binary as the worker, so a crate built on this
+    /// one must not start its own services (listeners, cgroup setup) there.
+    #[must_use]
+    pub fn is_internal_worker(&self) -> bool {
+        self.internal_prepare_image.is_some()
+    }
+}
+
+/// A service started beside the compute driver, with a handle to it.
+///
+/// An extra listener, for instance. It runs until it returns or the driver
+/// exits; set up anything that can fail (binding a port) before calling
+/// [`run`].
+pub type ExtraService = Box<dyn FnOnce(VmDriver) -> futures::future::BoxFuture<'static, ()> + Send>;
+
+/// Run the `openshell-driver-vm` executable: the launched mode (`serve`,
+/// `preflight`) when the command line asks for it, else [`run`] with the
+/// arguments parsed from the command line.
+pub async fn main(extras: Vec<ExtraService>) -> Result<()> {
     if let Some(code) = serve::dispatch().await {
         std::process::exit(code);
     }
-    let args = Args::parse();
+    run(Args::parse(), extras).await
+}
+
+/// Run the VM compute driver with `args` until it is shut down, with
+/// `extras` running beside it.
+///
+/// Internal worker invocations (`--internal-prepare-image`, `--internal-run-vm`)
+/// run their job and return without starting `extras`.
+pub async fn run(args: Args, extras: Vec<ExtraService>) -> Result<()> {
     if let Some(request) = args.internal_prepare_image {
         openshell_driver_vm::driver::run_image_preparation_worker(&request)
             .await
@@ -363,7 +398,7 @@ async fn main() -> Result<()> {
         supervisor_otlp,
         supervisor_gateway_name: args.gateway_name.clone(),
         state_dir: args.state_dir.clone(),
-        launcher_bin: None,
+        launcher_bin: args.launcher_bin.clone(),
         default_image: args.default_image.clone(),
         bootstrap_image: args.bootstrap_image.clone(),
         kernel_path: args.kernel_path,
@@ -413,6 +448,11 @@ async fn main() -> Result<()> {
     .map_err(|err| miette::miette!("{err}"))?
     .with_host_supervisor_command(host_supervisor, Vec::new());
 
+    let extra_tasks: Vec<_> = extras
+        .into_iter()
+        .map(|service| tokio::spawn(service(driver.clone())))
+        .collect();
+
     let socket_cleanup = driver.clone();
     let result = match listen_mode {
         ComputeDriverListenMode::Unix {
@@ -447,6 +487,9 @@ async fn main() -> Result<()> {
         }
     };
     socket_cleanup.remove_socket_root();
+    for task in extra_tasks {
+        task.abort();
+    }
     result
 }
 

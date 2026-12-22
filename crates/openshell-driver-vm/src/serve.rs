@@ -101,11 +101,11 @@ async fn run(
     // The VM driver has no backend to reach before construction, which
     // `Configure` triggers: libkrun and image preparation are used per sandbox.
 
-    crate::listener::prepare_compute_driver_socket(&args.bind_socket)
+    super::listener::prepare_compute_driver_socket(&args.bind_socket)
         .map_err(StartResult::error)?;
     let listener = UnixListener::bind(&args.bind_socket)
         .map_err(|error| StartResult::error(format!("bind socket: {error}")))?;
-    crate::listener::restrict_socket_permissions(&args.bind_socket).map_err(StartResult::error)?;
+    super::listener::restrict_socket_permissions(&args.bind_socket).map_err(StartResult::error)?;
 
     // Arm procguard so the driver dies with the gateway instead of orphaning
     // its per-sandbox VM launchers.
@@ -144,10 +144,10 @@ async fn run(
         .add_service(launch.into_server())
         .add_service(deferred)
         .serve_with_incoming_shutdown(
-            crate::listener::AuthenticatedUnixIncoming::new(listener, Some(args.expected_peer_pid)),
+            super::listener::AuthenticatedUnixIncoming::new(listener, Some(args.expected_peer_pid)),
             openshell_driver_sdk::stop_when_released(
                 shutdown,
-                crate::listener::shutdown_signal(),
+                super::listener::shutdown_signal(),
                 openshell_driver_sdk::EXTERNAL_STOP_GRACE,
             ),
         )

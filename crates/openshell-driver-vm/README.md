@@ -275,3 +275,25 @@ openshell-driver-vm preflight                                                   
 ```
 
 `settings_from_table` in `src/settings.rs` is the only place the table is parsed and validated. `serve` exits 78 on an invalid table. A setting the table leaves unset still falls back to the driver's environment variable (for example `OPENSHELL_VM_UPSTREAM_PROXY`), as it did when the gateway passed flags. The sandbox runtime path has no environment override. A `false` or an empty list in the table counts as unset for `enable_bind_mounts`, `provider_spiffe_allow_guest_tcp` and `nat64_prefixes`, so the environment can still enable them; an environment `false` for the two proxy acknowledgements means unset. The table rejects `guest_tls_ca`, `gateway_port` and the admission keys, which the gateway supplies in `Configure`. The driver binds its socket and answers `GetLaunchInfo` at once, but `ComputeDriver` calls return `UNAVAILABLE` and no VM state is created until `Configure` succeeds. `preflight` validates the table and exits.
+
+## Building on the driver
+
+The executable's entry points are public as `openshell_driver_vm::cli`, so another crate can run the
+driver with services of its own beside it:
+
+```rust
+let extra: openshell_driver_vm::cli::ExtraService = Box::new(|driver| {
+    Box::pin(async move {
+        // `driver.sandbox_views()` lists each sandbox: id, name, workspace, state,
+        // state directory and the VM launcher's process id.
+    })
+});
+openshell_driver_vm::cli::run(openshell_driver_vm::cli::Args::parse(), vec![extra]).await
+```
+
+`run` ends the services when the driver stops. An image-preparation worker (`Args::is_internal_worker`) is the
+driver's own executable run again, so start no services of your own there.
+
+`--launcher-bin` (`OPENSHELL_VM_LAUNCHER_BIN`) names the program the driver runs for every VM and for image
+preparation, in place of its own executable. It gets the same `--internal-run-vm` and
+`--internal-prepare-image` arguments. The standalone driver accepts it; `serve` does not.
