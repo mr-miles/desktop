@@ -113,6 +113,11 @@ struct Args {
     #[arg(long, env = "OPENSHELL_VM_BOOTSTRAP_IMAGE", default_value = "")]
     bootstrap_image: String,
 
+    /// Directory a workload starts in when its image declares none; the path
+    /// linked to the image's directory when it declares another.
+    #[arg(long, env = "OPENSHELL_VM_DEFAULT_WORKDIR", default_value = "/sandbox")]
+    default_workdir: String,
+
     #[arg(long)]
     kernel_path: Option<PathBuf>,
     /// Host path to the static Linux `openshell-sandbox` binary installed in
@@ -363,6 +368,7 @@ async fn main() -> Result<()> {
         supervisor_otlp,
         supervisor_gateway_name: args.gateway_name.clone(),
         state_dir: args.state_dir.clone(),
+        default_workdir: args.default_workdir.clone(),
         launcher_bin: None,
         default_image: args.default_image.clone(),
         bootstrap_image: args.bootstrap_image.clone(),

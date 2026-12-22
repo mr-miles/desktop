@@ -141,12 +141,14 @@ fn client() -> OciClient {
 
 /// The `Env` the `with_layers` fixture's image config declares.
 const IMAGE_ENV: [&str; 2] = ["PATH=/opt/tool/bin:/usr/bin", "FROM_IMAGE=1"];
+/// The `WorkingDir` it declares.
+const IMAGE_WORKDIR: &str = "/opt/tool/work";
 
 fn image_config() -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "architecture": linux_oci_arch(),
         "os": "linux",
-        "config": { "Env": IMAGE_ENV },
+        "config": { "Env": IMAGE_ENV, "WorkingDir": IMAGE_WORKDIR },
         "rootfs": { "type": "layers", "diff_ids": [] },
     }))
     .unwrap()
@@ -694,7 +696,8 @@ async fn bootstrap_extraction_limit_spans_layers_and_cleans_failed_build() {
         )
         .await
         .unwrap();
-    assert_eq!(image_env, IMAGE_ENV);
+    assert_eq!(image_env.env, IMAGE_ENV);
+    assert_eq!(image_env.working_dir.as_deref(), Some(IMAGE_WORKDIR));
     assert_eq!(fs::read(rootfs.join("shared")).unwrap(), [2; 4096]);
     assert!(!staging.join("config").exists());
     assert!(!staging.join("layers").exists());
@@ -735,6 +738,11 @@ async fn prepared_registry_image_records_config_env_before_building_the_disk() {
     let recorded: Vec<String> =
         serde_json::from_slice(&fs::read(entries[0].join(IMAGE_CACHE_ENV_FILE)).unwrap()).unwrap();
     assert_eq!(recorded, IMAGE_ENV, "{identity}");
+    assert_eq!(
+        crate::image_workdir::read_cached(&entries[0]).unwrap().as_deref(),
+        Some(IMAGE_WORKDIR),
+        "{identity}"
+    );
 }
 
 #[tokio::test]

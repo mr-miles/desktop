@@ -294,6 +294,24 @@ struct LocalContainerImage {
     engine: Docker,
     identity: String,
     env: Vec<String>,
+    working_dir: Option<String>,
+}
+
+impl LocalContainerImage {
+    fn runtime(&self) -> ImageRuntime {
+        ImageRuntime {
+            env: self.env.clone(),
+            working_dir: self.working_dir.clone(),
+        }
+    }
+}
+
+/// What an image declares for its workload: the `Env` and `WorkingDir` of its
+/// configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ImageRuntime {
+    env: Vec<String>,
+    working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +368,14 @@ impl std::fmt::Debug for VmNetworkSupervisorTrustSnapshot {
     }
 }
 
+/// The directory a workload starts in unless its image or the operator says
+/// otherwise: the one the guest init prepares for the sandbox account.
+pub const DEFAULT_WORKDIR: &str = "/sandbox";
+
+fn default_workdir() -> String {
+    DEFAULT_WORKDIR.to_string()
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
@@ -368,6 +394,10 @@ pub struct VmDriverConfig {
     /// Gateway name passed to supervisors for their telemetry.
     pub supervisor_gateway_name: Option<String>,
     pub state_dir: PathBuf,
+    /// Directory a workload starts in when its image declares none, and the
+    /// path linked to the image's directory when it declares another.
+    #[serde(default = "default_workdir")]
+    pub default_workdir: String,
     pub launcher_bin: Option<PathBuf>,
     pub default_image: String,
     pub bootstrap_image: String,
@@ -459,6 +489,7 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("supervisor_otlp", &self.supervisor_otlp)
             .field("supervisor_gateway_name", &self.supervisor_gateway_name)
             .field("state_dir", &self.state_dir)
+            .field("default_workdir", &self.default_workdir)
             .field("launcher_bin", &self.launcher_bin)
             .field("default_image", &self.default_image)
             .field("bootstrap_image", &self.bootstrap_image)
@@ -539,6 +570,7 @@ impl Default for VmDriverConfig {
             resource_admission:
                 openshell_core::resource_admission::ResourceAdmissionConfig::default(),
             state_dir: PathBuf::from("target/openshell-vm-driver"),
+            default_workdir: default_workdir(),
             launcher_bin: None,
             default_image: String::new(),
             bootstrap_image: String::new(),
@@ -1250,6 +1282,8 @@ impl VmDriver {
         config.validate_sandbox_identity()?;
         config.validate_runtime_security_config()?;
         config.validate_bootstrap_image_config()?;
+        config.default_workdir = crate::image_workdir::validate_default_working_dir(&config.default_workdir)
+            .map_err(|err| format!("invalid default_workdir: {err}"))?;
         config.validate_rootfs_tar_config()?;
         if config.grpc_endpoint.trim().is_empty() {
             return Err("openshell endpoint is required".to_string());
@@ -1441,6 +1475,7 @@ impl VmDriver {
         runtime_descriptor: &SandboxRuntimeDescriptor,
         auth_bundle: &openshell_core::jwt::SupervisorAuthBundle,
         sandbox_owner: SandboxOwnerIdentity,
+        workdir: &str,
     ) -> Result<(Child, Option<fs::File>), Status> {
         // The destination CA is staged on the host before either resolving
         // the supervisor binary or spawning it. It never crosses into a VM
@@ -1510,7 +1545,7 @@ impl VmDriver {
             .arg("--auth-bundle-file")
             .arg(&auth_bundle_path)
             .arg("--workdir")
-            .arg("/sandbox")
+            .arg(workdir)
             .args(upstream_proxy_args)
             .args(network_trust_args)
             .args(self.config.ipv6_egress.supervisor_args())
@@ -1940,6 +1975,14 @@ impl VmDriver {
         };
         let image_identity = image_plan.image_identity.clone();
         self.ensure_provisioning_active(&sandbox.id).await?;
+        // The image's working directory, else the operator's default. Both were
+        // validated, the first when it was recorded and read back.
+        let image_workdir = read_cached_image_workdir(&self.config.state_dir, &image_identity)?;
+        let workdir = crate::image_workdir::effective_working_dir(
+            image_workdir.as_deref(),
+            Some(&self.config.default_workdir),
+        )
+        .unwrap_or_else(default_workdir);
         let image_env = read_cached_image_env(&self.config.state_dir, &image_identity).await?;
         info!(
             sandbox_id = %sandbox.id,
@@ -2108,6 +2151,23 @@ impl VmDriver {
             } else {
                 Status::failed_precondition(message)
             });
+        }
+
+        // The guest init prepares only the default directory. Any other working
+        // directory (the image's, or a configured default) is made by a drop-in
+        // of the driver's own, which runs ahead of any an extension adds.
+        if workdir != DEFAULT_WORKDIR {
+            let link = crate::image_workdir::default_link(
+                Some(&self.config.default_workdir),
+                Some(&workdir),
+            );
+            plan.guest_init_dropins.insert(
+                0,
+                GuestInitDropin::new(
+                    crate::image_workdir::GUEST_DROPIN_NAME,
+                    crate::image_workdir::guest_dropin(&workdir, link.as_deref()),
+                ),
+            );
         }
 
         // The mount manifest is always written, even when empty, so an
@@ -2319,6 +2379,7 @@ impl VmDriver {
                     &sandbox,
                     runtime_descriptor.clone(),
                     launch_authentication.supervisor.clone(),
+                    &workdir,
                 )
                 .await
             }
@@ -2330,6 +2391,7 @@ impl VmDriver {
                     &runtime_descriptor,
                     &launch_authentication.supervisor,
                     sandbox_owner_state,
+                    &workdir,
                 )
                 .await
                 .map(|(child, liveness)| {
@@ -4077,14 +4139,18 @@ impl VmDriver {
                     image_identity = %image_identity,
                     "vm driver: resolved image from local container engine"
                 );
-                let env = inspect
-                    .config
-                    .and_then(|config| config.env)
-                    .unwrap_or_default();
+                let config = inspect.config.unwrap_or_default();
+                // The image is untrusted: a working directory the guest could
+                // not use counts as none.
+                let working_dir = config
+                    .working_dir
+                    .as_deref()
+                    .and_then(|raw| crate::image_workdir::normalize_working_dir(raw).ok().flatten());
                 Ok(Some(LocalContainerImage {
                     engine,
                     identity: image_identity,
-                    env,
+                    env: config.env.unwrap_or_default(),
+                    working_dir,
                 }))
             }
             Err(err) if is_docker_not_found_error(&err) && required_local_image => {
@@ -4271,7 +4337,7 @@ impl VmDriver {
             return Err(err);
         }
         if let Err(err) =
-            write_cached_image_env(&self.config.state_dir, &cache_identity, &local.env).await
+            write_cached_image_runtime(&self.config.state_dir, &cache_identity, &local.runtime()).await
         {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
@@ -4535,7 +4601,7 @@ impl VmDriver {
         )
         .await?;
         let image_env =
-            match read_registry_image_config_env(&layout_dir, &manifest.config, image_ref).await {
+            match read_registry_image_config(&layout_dir, &manifest.config, image_ref).await {
                 Ok(image_env) => image_env,
                 Err(err) => {
                     let _ = tokio::fs::remove_dir_all(&staging_dir).await;
@@ -4577,7 +4643,7 @@ impl VmDriver {
         write_oci_layout_for_manifest(&layout_dir, GUEST_IMAGE_OCI_REF, &manifest)
             .map_err(|err| Status::internal(format!("write OCI layout failed: {err}")))?;
         if let Err(err) =
-            write_cached_image_env(&self.config.state_dir, &cache_identity, &image_env).await
+            write_cached_image_runtime(&self.config.state_dir, &cache_identity, &image_env).await
         {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
@@ -4973,7 +5039,7 @@ impl VmDriver {
         }
 
         if let Err(err) =
-            write_cached_image_env(&self.config.state_dir, image_identity, &local.env).await
+            write_cached_image_runtime(&self.config.state_dir, image_identity, &local.runtime()).await
         {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
@@ -5130,7 +5196,7 @@ impl VmDriver {
             tokio::fs::create_dir_all(&cache_dir)
                 .await
                 .map_err(|err| Status::internal(format!("create image cache dir failed: {err}")))?;
-            write_cached_image_env(&self.config.state_dir, image_identity, &image_env).await?;
+            write_cached_image_runtime(&self.config.state_dir, image_identity, &image_env).await?;
             self.publish_prepared_image(&prepared_image, &image_path)
                 .await
         }
@@ -6384,7 +6450,7 @@ impl VmDriver {
         image_ref: &str,
         staging_dir: &Path,
         rootfs: &Path,
-    ) -> Result<Vec<String>, Status> {
+    ) -> Result<ImageRuntime, Status> {
         retry_registry_request("authenticate with registry", || {
             client.auth(reference, auth, RegistryOperation::Pull)
         })
@@ -6416,7 +6482,7 @@ impl VmDriver {
         )
         .await?;
         let image_env =
-            read_registry_image_config_env(&config_layout, &manifest.config, image_ref).await?;
+            read_registry_image_config(&config_layout, &manifest.config, image_ref).await?;
         let _ = remove_bootstrap_staging(&config_layout).await;
 
         tokio::fs::create_dir_all(rootfs)
@@ -7472,13 +7538,13 @@ fn image_cache_staging_dir(root: &Path, image_identity: &str) -> PathBuf {
     ))
 }
 
-/// The `Env` of a config blob already downloaded and digest-verified into
-/// `layout_dir`.
-async fn read_registry_image_config_env(
+/// The `Env` and `WorkingDir` of a config blob already downloaded and
+/// digest-verified into `layout_dir`.
+async fn read_registry_image_config(
     layout_dir: &Path,
     config: &OciDescriptor,
     image_ref: &str,
-) -> Result<Vec<String>, Status> {
+) -> Result<ImageRuntime, Status> {
     let path = oci_layout_blob_path(layout_dir, &config.digest)
         .map_err(|err| Status::failed_precondition(format!("invalid config digest: {err}")))?;
     let metadata = tokio::fs::metadata(&path)
@@ -7492,9 +7558,32 @@ async fn read_registry_image_config_env(
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|err| Status::internal(format!("read OCI config blob failed: {err}")))?;
-    oci_image_config_env(&bytes).map_err(|err| {
+    let invalid = |err: String| {
         Status::failed_precondition(format!("vm sandbox image '{image_ref}': {err}"))
+    };
+    Ok(ImageRuntime {
+        env: oci_image_config_env(&bytes).map_err(invalid)?,
+        working_dir: crate::image_workdir::oci_config_working_dir(&bytes).map_err(invalid)?,
     })
+}
+
+/// Record an image's `Env` and `WorkingDir` beside its cache entry, before
+/// the disk is published.
+async fn write_cached_image_runtime(
+    root: &Path,
+    image_identity: &str,
+    runtime: &ImageRuntime,
+) -> Result<(), Status> {
+    write_cached_image_env(root, image_identity, &runtime.env).await?;
+    crate::image_workdir::write_cached(&image_cache_dir(root, image_identity), runtime.working_dir.as_deref())
+        .map_err(|err| Status::internal(format!("store image working directory: {err}")))
+}
+
+/// The `WorkingDir` recorded for a cache entry; none for a rootfs archive or
+/// an image that declares none.
+fn read_cached_image_workdir(root: &Path, image_identity: &str) -> Result<Option<String>, Status> {
+    crate::image_workdir::read_cached(&image_cache_dir(root, image_identity))
+        .map_err(|err| Status::internal(format!("cached image working directory is unreadable: {err}")))
 }
 
 fn oci_layout_blobs_dir(layout_dir: &Path) -> PathBuf {
@@ -12392,7 +12481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_registry_image_config_env_rejects_oversized_config() {
+    async fn read_registry_image_config_rejects_oversized_config() {
         let layout = tempfile::tempdir().unwrap();
         let digest = format!("sha256:{}", "a".repeat(64));
         let blob_path = oci_layout_blob_path(layout.path(), &digest).unwrap();
@@ -12405,7 +12494,7 @@ mod tests {
             size: i64::try_from(MAX_IMAGE_CONFIG_BYTES + 1).unwrap(),
             ..Default::default()
         };
-        let error = read_registry_image_config_env(layout.path(), &descriptor, "test:latest")
+        let error = read_registry_image_config(layout.path(), &descriptor, "test:latest")
             .await
             .unwrap_err();
         assert!(error.message().contains("exceeds"), "{error}");

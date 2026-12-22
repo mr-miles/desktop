@@ -127,6 +127,7 @@ pub async fn launch(
     sandbox: &DriverSandbox,
     runtime_descriptor: SandboxRuntimeDescriptor,
     auth: SupervisorAuthBundle,
+    workdir: &str,
 ) -> Result<SandboxSupervision, Status> {
     let endpoint = control_endpoint(&runtime_descriptor.transport)?;
     let main_process_spec = MainProcessConfig::encode_driver_spec(sandbox.spec.as_ref())
@@ -145,7 +146,7 @@ pub async fn launch(
                 runtime_descriptor,
                 auth,
                 main_process_spec,
-                workdir: Some("/sandbox".to_string()),
+                workdir: Some(workdir.to_string()),
                 container_image,
             },
             endpoint,

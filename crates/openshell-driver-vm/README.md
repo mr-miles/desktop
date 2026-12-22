@@ -281,3 +281,19 @@ openshell-driver-vm preflight                                                   
 ```
 
 `settings_from_table` in `src/settings.rs` is the only place the table is parsed and validated. `serve` exits 78 on an invalid table. A setting the table leaves unset still falls back to the driver's environment variable (for example `OPENSHELL_VM_UPSTREAM_PROXY`), as it did when the gateway passed flags. The sandbox runtime path has no environment override. A `false` or an empty list in the table counts as unset for `enable_bind_mounts`, `provider_spiffe_allow_guest_tcp` and `nat64_prefixes`, so the environment can still enable them; an environment `false` for the two proxy acknowledgements means unset. The table rejects `guest_tls_ca`, `gateway_port` and the admission keys, which the gateway supplies in `Configure`. The driver binds its socket and answers `GetLaunchInfo` at once, but `ComputeDriver` calls return `UNAVAILABLE` and no VM state is created until `Configure` succeeds. `preflight` validates the table and exits.
+
+## Image working directory
+
+A workload starts in the `WorkingDir` its image declares, as it does under Docker or Podman, and not always in
+`/sandbox`. The driver reads it from the image configuration (a registry image's config blob or a local engine's
+inspect data), keeps it beside the cached disk (`image-workdir`), and passes it to the host supervisor as `--workdir`,
+which starts the workload there, makes it the workload's `HOME` and grants it in the filesystem policy. The image is
+untrusted: a directory that is not absolute, contains `..`, or is one the guest owns (`/proc`, `/sys`, `/dev`,
+`/opt/openshell`, `/.openshell`) counts as none.
+
+A directory other than `/sandbox` is made by a guest init drop-in (`05-image-workdir.sh`, written by the driver and
+run by `vm-init` before the supervisor starts). It creates the directory without following symlinks, hands it to the
+sandbox account, and sets that account's home to it. The account's home changes only when OpenShell created the
+account. An image with no `WORKDIR` uses `--default-workdir` (`OPENSHELL_VM_DEFAULT_WORKDIR`, default `/sandbox`).
+When an image's directory differs from the default, the default becomes a symlink to it, unless the image put files
+in the default. The launched mode uses `/sandbox`.

@@ -229,6 +229,7 @@ fn driver_config(
         supervisor_otlp,
         supervisor_gateway_name: gateway.gateway_name.clone(),
         state_dir: settings.state_dir,
+        default_workdir: openshell_driver_vm::driver::DEFAULT_WORKDIR.to_string(),
         launcher_bin: None,
         default_image: settings.default_image,
         bootstrap_image: settings.bootstrap_image,
