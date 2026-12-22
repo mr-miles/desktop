@@ -13312,6 +13312,58 @@ mod tests {
     }
 
     #[test]
+    fn current_image_cache_prefixes_cover_every_identity_this_build_creates() {
+        let config = VmDriverConfig::default();
+        let binary = b"sandbox";
+        let prefixes = current_image_cache_prefixes(&config, binary);
+        let is_current = |identity: &str| {
+            let name = sanitize_image_identity(identity);
+            prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix.as_str()))
+        };
+        assert!(is_current(&bootstrap_image_cache_identity(
+            "sha256:boot",
+            binary
+        )));
+        assert!(is_current(&prepared_image_cache_identity(
+            "sha256:image",
+            &config
+        )));
+        assert!(is_current(&rootfs_tar_cache_identity(
+            &compute_bytes_sha256_hex(b"rootfs"),
+            &config
+        )));
+
+        // A bootstrap disk built around another sandbox binary is not this
+        // build's: the guest it boots runs that binary.
+        assert!(!is_current(&bootstrap_image_cache_identity(
+            "sha256:boot",
+            b"another sandbox binary"
+        )));
+        // Images prepared for another sandbox account are not this build's.
+        let configured = VmDriverConfig {
+            sandbox_uid: Some(2000),
+            ..VmDriverConfig::default()
+        };
+        assert!(!is_current(&prepared_image_cache_identity(
+            "sha256:image",
+            &configured
+        )));
+    }
+
+    #[test]
+    fn an_image_cache_prefix_is_what_every_identity_of_its_kind_starts_with() {
+        let config = VmDriverConfig::default();
+        let prefix = bootstrap_image_cache_prefix(b"sandbox");
+        assert!(bootstrap_image_cache_identity("sha256:a", b"sandbox").starts_with(&prefix));
+        assert!(bootstrap_image_cache_identity("sha256:b", b"sandbox").starts_with(&prefix));
+        let prefix = prepared_image_cache_prefix(&config);
+        assert!(prepared_image_cache_identity("sha256:a", &config).starts_with(&prefix));
+        assert!(prepared_image_cache_identity("sha256:b", &config).starts_with(&prefix));
+    }
+
+    #[test]
     fn bootstrap_image_cache_identity_includes_rootfs_layout_version_and_guest_runtime() {
         let identity = bootstrap_image_cache_identity("sha256:bootstrap-image", b"sandbox");
         assert!(identity.starts_with(&format!(
