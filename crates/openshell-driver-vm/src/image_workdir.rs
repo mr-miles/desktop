@@ -3,7 +3,262 @@
 
 //! The working directory a container image declares (`WORKDIR`).
 //!
-//! Not implemented yet; see the tests.
+//! A container runtime starts the workload in the image's `WorkingDir`. The VM
+//! driver unpacks the image into a disk and starts every workload in a fixed
+//! `/sandbox`. This module reads the setting from the OCI image configuration,
+//! keeps it beside the prepared disk, and builds the guest init drop-in that
+//! prepares the directory.
+//!
+//! The image is untrusted input: a working directory the guest could not use is
+//! dropped, and the directory is created without following symlinks.
+
+use std::io;
+use std::path::Path;
+
+/// File beside a prepared image disk that holds its working directory. An
+/// image that declares none has no file.
+pub const IMAGE_WORKDIR_FILE: &str = "image-workdir";
+
+/// Name of the guest init drop-in that prepares the working directory. The
+/// `05-` prefix runs it before drop-ins that might use the directory.
+pub const GUEST_DROPIN_NAME: &str = "05-image-workdir.sh";
+
+/// Directories the guest owns or mounts over. An image cannot make these the
+/// workload's working directory.
+const RESERVED_WORKDIRS: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/opt/openshell",
+    "/.openshell",
+    "/.openshell-bootstrap",
+];
+
+/// Validate and normalize a working directory.
+///
+/// Returns `Ok(None)` for an empty value or `/`: the workload then starts in
+/// `/` without that directory being made writable.
+pub fn normalize_working_dir(raw: &str) -> Result<Option<String>, String> {
+    let raw = raw.trim_end_matches('/');
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if !raw.starts_with('/') {
+        return Err(format!("WORKDIR is not absolute: {raw:?}"));
+    }
+    if raw.contains(['\0', '\n', '\r']) {
+        return Err("WORKDIR contains a control character".to_string());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err(format!("WORKDIR contains '..': {raw:?}")),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let normalized = format!("/{}", parts.join("/"));
+    for reserved in RESERVED_WORKDIRS {
+        if normalized == *reserved || normalized.starts_with(&format!("{reserved}/")) {
+            return Err(format!("WORKDIR {normalized} is reserved by the guest"));
+        }
+    }
+    Ok(Some(normalized))
+}
+
+/// Validate the operator's default working directory and return it normalized.
+/// Unlike an image's, a bad one is an error, and `/` is not a usable default.
+pub fn validate_default_working_dir(raw: &str) -> Result<String, String> {
+    normalize_working_dir(raw)?
+        .ok_or_else(|| format!("default workdir must be a directory below /, got {raw:?}"))
+}
+
+/// The working directory an OCI image configuration blob declares. A value the
+/// guest could not use counts as none; a blob that is not JSON is an error.
+pub fn oci_config_working_dir(blob: &[u8]) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Document {
+        #[serde(default)]
+        config: Option<Section>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Section {
+        #[serde(rename = "WorkingDir", default)]
+        working_dir: Option<String>,
+    }
+    let document: Document = serde_json::from_slice(blob)
+        .map_err(|error| format!("parse OCI image configuration: {error}"))?;
+    Ok(document
+        .config
+        .and_then(|config| config.working_dir)
+        .and_then(|raw| normalize_working_dir(&raw).ok().flatten()))
+}
+
+/// The directory the workload starts in: the image's, else the operator's default.
+pub fn effective_working_dir(image: Option<&str>, default: Option<&str>) -> Option<String> {
+    image.or(default).map(ToString::to_string)
+}
+
+/// The path the guest should make a symlink to the working directory: the
+/// operator's default, when the image chose a different one. None when either
+/// contains the other, as the link would then hide the working directory or
+/// point into itself. Both paths are already normalized.
+pub fn default_link(default: Option<&str>, workdir: Option<&str>) -> Option<String> {
+    let (link, workdir) = (default?, workdir?);
+    let contains =
+        |outer: &str, inner: &str| inner == outer || inner.starts_with(&format!("{outer}/"));
+    (!contains(link, workdir) && !contains(workdir, link)).then(|| link.to_string())
+}
+
+/// Record an image's working directory in its cache directory (`None` removes
+/// the record). Call it before the disk is published: a published disk is what
+/// makes the entry a cache hit.
+pub fn write_cached(cache_dir: &Path, workdir: Option<&str>) -> io::Result<()> {
+    let path = cache_dir.join(IMAGE_WORKDIR_FILE);
+    let Some(workdir) = workdir else {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    };
+    let staged = cache_dir.join(format!("{IMAGE_WORKDIR_FILE}.tmp-{}", std::process::id()));
+    std::fs::write(&staged, workdir)?;
+    std::fs::rename(&staged, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
+    })
+}
+
+/// The working directory recorded in a cache directory. No record, as for a
+/// rootfs archive or an image that declares none, means none. The value is
+/// validated again: the cache is on disk, not trusted.
+pub fn read_cached(cache_dir: &Path) -> Result<Option<String>, String> {
+    let path = cache_dir.join(IMAGE_WORKDIR_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => normalize_working_dir(contents.trim_end_matches('\n')),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read {}: {error}", path.display())),
+    }
+}
+
+/// Quote `value` as one shell word.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// The guest init drop-in that prepares `workdir` and, when `link` is set,
+/// makes `link` a symlink to it.
+///
+/// The guest's init executes drop-ins from the driver's own config directory,
+/// after the sandbox account exists and before the supervisor starts, with
+/// `ROOT_PREFIX` naming the workload's root.
+pub fn guest_dropin(workdir: &str, link: Option<&str>) -> String {
+    let workdir = shell_quote(workdir);
+    let link = shell_quote(link.unwrap_or(""));
+    format!(
+        r#"#!/bin/sh
+# Written by the VM driver: prepare the image's WORKDIR for the sandbox account.
+set -eu
+
+root="${{ROOT_PREFIX:-}}"
+workdir={workdir}
+link={link}
+
+fail() {{
+    echo "openshell-vm-init: $*" >&2
+    exit 1
+}}
+warn() {{
+    echo "openshell-vm-init: WARN: $*" >&2
+}}
+
+# The sandbox account's uid:gid, as the guest init settled it.
+owner="$(awk -F: '$1 == "sandbox" {{ print $3 ":" $4; exit }}' "$root/etc/passwd" 2>/dev/null || true)"
+[ -n "$owner" ] || owner=1000:1000
+
+# Walk the path one component at a time without following symlinks, so an
+# image cannot redirect the directory onto another guest path.
+path="$root"
+old_ifs="$IFS"
+IFS=/
+set -f
+set -- ${{workdir#/}}
+set +f
+IFS="$old_ifs"
+for component in "$@"; do
+    [ -n "$component" ] || continue
+    path="$path/$component"
+    if [ -L "$path" ]; then
+        fail "image WORKDIR $workdir traverses symlink ${{path#"$root"}}"
+    fi
+    if [ ! -e "$path" ]; then
+        mkdir "$path" && chown "$owner" "$path" || fail "failed to create image WORKDIR $workdir"
+    elif [ ! -d "$path" ]; then
+        fail "image WORKDIR $workdir is not a directory"
+    fi
+done
+
+current="$(stat -c '%u:%g' "$path" 2>/dev/null || true)"
+if [ "$current" != "$owner" ]; then
+    chown -R "$owner" "$path" || fail "failed to hand image WORKDIR $workdir to $owner"
+fi
+chmod u+rwx "$path"
+
+# Point the sandbox account's home at the workdir, matching the HOME the
+# supervisor gives the workload. Only the account OpenShell created is changed;
+# an image's own sandbox account keeps its home.
+passwd="$root/etc/passwd"
+if [ -f "$passwd" ]; then
+    awk -F: -v OFS=: -v home="$workdir" \
+        '$1 == "sandbox" && $5 == "OpenShell Sandbox" {{ $6 = home }} {{ print }}' \
+        "$passwd" >"$passwd.openshell" || {{ rm -f "$passwd.openshell"; fail "failed to set the sandbox account's home"; }}
+    mv "$passwd.openshell" "$passwd"
+fi
+
+# Make the operator's default directory a symlink to the workdir, so tools that
+# expect the default find the workload's files. Best effort: an empty directory
+# (the image's, or one the init left) is replaced; anything else belongs to the
+# image and is left alone.
+if [ -n "$link" ]; then
+    lpath="$root"
+    parent="${{link%/*}}"
+    if [ -n "$parent" ]; then
+        old_ifs="$IFS"
+        IFS=/
+        set -f
+        set -- ${{parent#/}}
+        set +f
+        IFS="$old_ifs"
+        for component in "$@"; do
+            [ -n "$component" ] || continue
+            lpath="$lpath/$component"
+            if [ -L "$lpath" ] || {{ [ -e "$lpath" ] && [ ! -d "$lpath" ]; }}; then
+                warn "not linking $link to $workdir: ${{lpath#"$root"}} is not a plain directory"
+                exit 0
+            fi
+            [ -d "$lpath" ] || mkdir "$lpath"
+        done
+    fi
+    lpath="$lpath/${{link##*/}}"
+    if [ -L "$lpath" ]; then
+        [ "$(readlink "$lpath")" = "$workdir" ] || warn "not linking $link to $workdir: it already links to $(readlink "$lpath")"
+        exit 0
+    fi
+    if [ -d "$lpath" ] && ! rmdir "$lpath" 2>/dev/null; then
+        warn "not linking $link to $workdir: the image's $link is not empty"
+        exit 0
+    fi
+    if [ -e "$lpath" ]; then
+        warn "not linking $link to $workdir: $link is not a directory"
+        exit 0
+    fi
+    ln -s "$workdir" "$lpath" || warn "failed to link $link to $workdir"
+fi
+"#
+    )
+}
 
 #[cfg(test)]
 mod tests {
