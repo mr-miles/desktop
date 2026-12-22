@@ -229,6 +229,7 @@ fn driver_config(
         supervisor_otlp,
         supervisor_gateway_name: gateway.gateway_name.clone(),
         state_dir: settings.state_dir,
+        image_cache_max_idle_hours: 0,
         launcher_bin: None,
         default_image: settings.default_image,
         bootstrap_image: settings.bootstrap_image,

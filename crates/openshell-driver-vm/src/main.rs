@@ -296,6 +296,12 @@ struct Args {
 
     #[arg(long, hide = true)]
     vm_mount: Vec<String>,
+
+    /// Hours an unused image cache entry of this driver build is kept before
+    /// it is removed; entries of other builds that no sandbox uses go at once.
+    /// 0 removes nothing.
+    #[arg(long, env = "OPENSHELL_VM_IMAGE_CACHE_MAX_IDLE_HOURS", default_value_t = 0)]
+    image_cache_max_idle_hours: u64,
 }
 
 #[tokio::main]
@@ -363,6 +369,7 @@ async fn main() -> Result<()> {
         supervisor_otlp,
         supervisor_gateway_name: args.gateway_name.clone(),
         state_dir: args.state_dir.clone(),
+        image_cache_max_idle_hours: args.image_cache_max_idle_hours,
         launcher_bin: None,
         default_image: args.default_image.clone(),
         bootstrap_image: args.bootstrap_image.clone(),

@@ -17,6 +17,7 @@ use crate::gpu::{GpuInventory, allocate_vsock_cid};
 
 use crate::isolation::VmBoundarySpec;
 use crate::layer_applier::BootstrapExtractionBudget;
+use crate::image_cache_gc;
 use crate::lifecycle::{
     BackendFeature, GuestInitDropin, LaunchAbortReason, LaunchPlan, LifecycleExtensionRegistry,
     RestoreContext, extension_state_dir,
@@ -356,6 +357,11 @@ pub struct VmDriverConfig {
     /// Gateway name passed to supervisors for their telemetry.
     pub supervisor_gateway_name: Option<String>,
     pub state_dir: PathBuf,
+    /// Hours an unused image cache entry of the current driver build is kept
+    /// before it is removed. Entries of other builds that no sandbox uses go at
+    /// once. 0 (the default) removes nothing.
+    #[serde(default)]
+    pub image_cache_max_idle_hours: u64,
     pub launcher_bin: Option<PathBuf>,
     pub default_image: String,
     pub bootstrap_image: String,
@@ -447,6 +453,7 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("supervisor_otlp", &self.supervisor_otlp)
             .field("supervisor_gateway_name", &self.supervisor_gateway_name)
             .field("state_dir", &self.state_dir)
+            .field("image_cache_max_idle_hours", &self.image_cache_max_idle_hours)
             .field("launcher_bin", &self.launcher_bin)
             .field("default_image", &self.default_image)
             .field("bootstrap_image", &self.bootstrap_image)
@@ -527,6 +534,7 @@ impl Default for VmDriverConfig {
             resource_admission:
                 openshell_core::resource_admission::ResourceAdmissionConfig::default(),
             state_dir: PathBuf::from("target/openshell-vm-driver"),
+            image_cache_max_idle_hours: 0,
             launcher_bin: None,
             default_image: String::new(),
             bootstrap_image: String::new(),
@@ -1203,6 +1211,9 @@ pub struct VmDriver {
     host_supervisor_command: Option<(PathBuf, Vec<String>)>,
     registry: Arc<Mutex<HashMap<String, SandboxRecord>>>,
     image_cache_lock: Arc<Mutex<()>>,
+    /// Held shared while a sandbox resolves and records its images, and
+    /// exclusive while unused image cache entries are removed.
+    image_cache_use: Arc<tokio::sync::RwLock<()>>,
     preparation_root: Option<PathBuf>,
     events: broadcast::Sender<WatchSandboxesEvent>,
     gpu_inventory: Option<Arc<std::sync::Mutex<GpuInventory>>>,
@@ -1322,6 +1333,7 @@ impl VmDriver {
             host_supervisor_command: None,
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events,
             gpu_inventory,
@@ -1330,6 +1342,7 @@ impl VmDriver {
         preparation::reconcile(&image_cache_root_dir(&driver.config.state_dir))
             .map_err(|error| format!("reconcile image preparation staging: {error}"))?;
         driver.restore_persisted_sandboxes().await;
+        driver.schedule_image_cache_gc();
         Ok(driver)
     }
 
@@ -1818,8 +1831,11 @@ impl VmDriver {
         overlay_preparation: OverlayPreparation,
     ) {
         let sandbox_id = sandbox.id.clone();
-        if let Err(err) = self
-            .provision_sandbox_inner(
+        // Image cache cleanup waits while this sandbox resolves and records its
+        // images, then runs once it is done.
+        let result = {
+            let _image_use = self.image_cache_use.clone().read_owned().await;
+            self.provision_sandbox_inner(
                 sandbox,
                 image_ref,
                 state_dir.clone(),
@@ -1827,7 +1843,9 @@ impl VmDriver {
                 overlay_preparation,
             )
             .await
-        {
+        };
+        self.schedule_image_cache_gc();
+        if let Err(err) = result {
             tracing::Span::current().record("otel.status_code", "ERROR");
             if err.code() == tonic::Code::Cancelled {
                 if overlay_preparation == OverlayPreparation::Fresh {
@@ -1927,6 +1945,11 @@ impl VmDriver {
             .await?
         };
         let image_identity = image_plan.image_identity.clone();
+        self.note_image_use(ImageUse::Provisioned {
+            image: image_identity.clone(),
+            bootstrap: image_plan.bootstrap_image_identity.clone(),
+        })
+        .await;
         self.ensure_provisioning_active(&sandbox.id).await?;
         info!(
             sandbox_id = %sandbox.id,
@@ -2485,6 +2508,8 @@ impl VmDriver {
             record_id,
             platform_event("vm", "Normal", "Stopped", "VM sandbox stopped".to_string()),
         );
+        self.note_image_use(ImageUse::Sandbox(state_dir)).await;
+        self.schedule_image_cache_gc();
         Ok(())
     }
 
@@ -2680,6 +2705,7 @@ impl VmDriver {
             self.release_gpu(&record_id);
         }
 
+        self.note_image_use(ImageUse::Sandbox(state_dir.clone())).await;
         remove_sandbox_state_dir(&self.config.state_dir, &state_dir).await?;
         remove_sandbox_socket_dir(&self.socket_root_fd, &record_id);
 
@@ -2689,6 +2715,7 @@ impl VmDriver {
         }
 
         self.publish_deleted(record_id);
+        self.schedule_image_cache_gc();
         span_status.finish(Ok(DeleteSandboxResponse { deleted: true }))
     }
 
@@ -3023,6 +3050,113 @@ impl VmDriver {
             task.abort();
         }
         true
+    }
+
+    /// Record a use of image cache entries, which restarts their idle time in
+    /// [`crate::image_cache_gc`]. Best effort: a failure is logged and only
+    /// leaves the previous use as the last one.
+    async fn note_image_use(&self, image_use: ImageUse) {
+        if self.config.image_cache_max_idle_hours == 0 {
+            return;
+        }
+        let cache_root = image_cache_root_dir(&self.config.state_dir);
+        let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let now = std::time::SystemTime::now();
+            let (image, bootstrap) = match image_use {
+                ImageUse::Provisioned { image, bootstrap } => {
+                    let bootstrap = sanitize_image_identity(&bootstrap);
+                    image_cache_gc::record_current_bootstrap(&cache_root, &bootstrap)?;
+                    (Some(sanitize_image_identity(&image)), Some(bootstrap))
+                }
+                ImageUse::Sandbox(state_dir) => (
+                    image_cache_gc::sandbox_entry(&state_dir)?,
+                    image_cache_gc::read_current_bootstrap(&cache_root)?,
+                ),
+            };
+            for name in image.iter().chain(bootstrap.iter()) {
+                image_cache_gc::mark_used(&cache_root, name, now)?;
+            }
+            Ok(())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "vm driver: could not record image cache use"),
+            Err(error) => warn!(%error, "vm driver: image cache use task failed"),
+        }
+    }
+
+    /// Remove unused image cache entries in the background. Skipped while a
+    /// sandbox provisions: it holds the image-use lock shared and schedules
+    /// another pass when it finishes.
+    fn schedule_image_cache_gc(&self) {
+        let hours = self.config.image_cache_max_idle_hours;
+        if hours == 0 {
+            return;
+        }
+        let Ok(guard) = self.image_cache_use.clone().try_write_owned() else {
+            return;
+        };
+        let cache_root = image_cache_root_dir(&self.config.state_dir);
+        let sandboxes_root = sandboxes_root_dir(&self.config.state_dir);
+        let config = self.config.clone();
+        let max_idle = Duration::from_secs(hours.saturating_mul(3600));
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            // Which bootstrap disks are this build's depends on the guest
+            // sandbox binary. Without it nothing can be told apart, so remove
+            // nothing.
+            let sandbox_binary =
+                match load_sandbox_binary(config.sandbox_runtime_path.as_deref())
+                {
+                    Ok(binary) => binary,
+                    Err(error) => {
+                        warn!(%error, "vm driver: image cache cleanup skipped");
+                        return;
+                    }
+                };
+            let current_prefixes = current_image_cache_prefixes(&config, &sandbox_binary);
+            // Image preparation workers publish entries under this lock.
+            let _cache_lock = match preparation::cache_lock(&cache_root) {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => {
+                    warn!(%error, "vm driver: image cache cleanup could not lock the cache");
+                    return;
+                }
+            };
+            let report = match image_cache_gc::collect(&image_cache_gc::Policy {
+                cache_root: &cache_root,
+                sandboxes_root: &sandboxes_root,
+                current_prefixes: &current_prefixes,
+                max_idle,
+                now: std::time::SystemTime::now(),
+            }) {
+                Ok(report) => report,
+                Err(error) => {
+                    warn!(%error, "vm driver: image cache cleanup skipped");
+                    return;
+                }
+            };
+            for removed in &report.removed {
+                info!(
+                    image_cache_entry = %removed.name,
+                    bytes = removed.bytes,
+                    reason = if removed.other_build { "other driver build" } else { "unused" },
+                    "vm driver: removed image cache entry"
+                );
+            }
+            for (name, error) in &report.failed {
+                warn!(image_cache_entry = %name, %error, "vm driver: could not clean image cache entry");
+            }
+            if !report.removed.is_empty() {
+                info!(
+                    removed = report.removed.len(),
+                    kept = report.kept,
+                    "vm driver: image cache cleanup finished"
+                );
+            }
+        });
     }
 
     /// Best-effort removal of the per-driver socket root. VM children are
@@ -5341,6 +5475,7 @@ pub async fn run_image_preparation_worker(request_path: &Path) -> Result<(), Str
         host_supervisor_command: None,
         registry: Arc::new(Mutex::new(HashMap::new())),
         image_cache_lock: Arc::new(Mutex::new(())),
+        image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
         preparation_root: Some(directory),
         events,
         gpu_inventory: None,
@@ -7394,7 +7529,16 @@ fn bootstrap_image_cache_identity(image_identity: &str, sandbox_binary: &[u8]) -
     // SHA-512. Persisted identities still use the unchanged path lookup.
     let image_identity = compute_bytes_sha256_hex(image_identity.as_bytes());
     format!(
-        "{BOOTSTRAP_IMAGE_CACHE_LAYOUT_VERSION}:openshell-{}:guest-{}:{image_identity}",
+        "{}{image_identity}",
+        bootstrap_image_cache_prefix(sandbox_binary)
+    )
+}
+
+/// What every bootstrap cache identity of this driver build starts with: the
+/// layout, the OpenShell version and the guest sandbox binary it installs.
+fn bootstrap_image_cache_prefix(sandbox_binary: &[u8]) -> String {
+    format!(
+        "{BOOTSTRAP_IMAGE_CACHE_LAYOUT_VERSION}:openshell-{}:guest-{}:",
         openshell_core::VERSION,
         sandbox_guest_runtime_identity(sandbox_binary)
     )
@@ -7409,14 +7553,32 @@ fn configured_sandbox_identity(config: &VmDriverConfig) -> Option<(u32, u32)> {
 
 fn prepared_image_cache_identity(image_identity: &str, config: &VmDriverConfig) -> String {
     let image_identity = compute_bytes_sha256_hex(image_identity.as_bytes());
+    format!(
+        "{}{image_identity}",
+        prepared_image_cache_prefix(config)
+    )
+}
+
+/// What every prepared-image cache identity of this driver build starts with:
+/// the layout, the OpenShell version and the sandbox account the image is
+/// prepared for.
+fn prepared_image_cache_prefix(config: &VmDriverConfig) -> String {
     let identity = configured_sandbox_identity(config).map_or_else(
         || "image-account".to_string(),
         |(uid, gid)| format!("configured-{uid}-{gid}"),
     );
     format!(
-        "{PREPARED_IMAGE_CACHE_LAYOUT_VERSION}:openshell-{}:{identity}:{image_identity}",
+        "{PREPARED_IMAGE_CACHE_LAYOUT_VERSION}:openshell-{}:{identity}:",
         openshell_core::VERSION
     )
+}
+
+/// The sanitized name prefixes of the cache entries this driver build creates.
+fn current_image_cache_prefixes(config: &VmDriverConfig, sandbox_binary: &[u8]) -> Vec<String> {
+    vec![
+        sanitize_image_identity(&bootstrap_image_cache_prefix(sandbox_binary)),
+        sanitize_image_identity(&prepared_image_cache_prefix(config)),
+    ]
 }
 
 fn registry_layer_download_concurrency() -> usize {
@@ -7431,6 +7593,14 @@ fn registry_layer_download_concurrency_value(value: Option<&str>) -> usize {
         .map_or(DEFAULT_REGISTRY_LAYER_DOWNLOAD_CONCURRENCY, |value| {
             value.min(MAX_REGISTRY_LAYER_DOWNLOAD_CONCURRENCY)
         })
+}
+
+/// Which image cache entries a sandbox used.
+enum ImageUse {
+    /// Provisioning resolved these cache identities.
+    Provisioned { image: String, bootstrap: String },
+    /// The sandbox in this state directory stopped or is being deleted.
+    Sandbox(PathBuf),
 }
 
 fn sanitize_image_identity(image_identity: &str) -> String {
@@ -11580,6 +11750,7 @@ mod tests {
             launcher_bin: PathBuf::from("/tmp/openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events: broadcast::channel(WATCH_BUFFER).0,
             gpu_inventory: None,
@@ -11844,6 +12015,7 @@ mod tests {
             launcher_bin: PathBuf::from("/tmp/openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events: broadcast::channel(WATCH_BUFFER).0,
             gpu_inventory: None,
@@ -11881,6 +12053,7 @@ mod tests {
             launcher_bin: PathBuf::from("/tmp/openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events: broadcast::channel(WATCH_BUFFER).0,
             gpu_inventory: None,
@@ -11912,6 +12085,7 @@ mod tests {
             launcher_bin: PathBuf::from("/tmp/openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events: broadcast::channel(WATCH_BUFFER).0,
             gpu_inventory: None,
@@ -11944,6 +12118,7 @@ mod tests {
             launcher_bin: PathBuf::from("/tmp/openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events: broadcast::channel(WATCH_BUFFER).0,
             gpu_inventory: None,
@@ -11971,6 +12146,7 @@ mod tests {
             launcher_bin: PathBuf::from("/tmp/openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events: broadcast::channel(WATCH_BUFFER).0,
             gpu_inventory: None,
@@ -11995,6 +12171,7 @@ mod tests {
             launcher_bin: PathBuf::from("/tmp/openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events: broadcast::channel(WATCH_BUFFER).0,
             gpu_inventory: None,
@@ -12888,6 +13065,7 @@ mod tests {
             launcher_bin: PathBuf::from("openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events,
             gpu_inventory: None,
@@ -12958,6 +13136,7 @@ mod tests {
             launcher_bin: PathBuf::from("openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events,
             gpu_inventory: None,
@@ -13016,6 +13195,7 @@ mod tests {
             launcher_bin: PathBuf::from("openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events,
             gpu_inventory: None,
@@ -13901,6 +14081,7 @@ while :; do sleep 0.05; done"#,
             launcher_bin: PathBuf::from("openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events,
             gpu_inventory: None,
@@ -14251,6 +14432,7 @@ while :; do sleep 0.05; done"#,
             launcher_bin: PathBuf::from("openshell-driver-vm"),
             registry: Arc::new(Mutex::new(HashMap::new())),
             image_cache_lock: Arc::new(Mutex::new(())),
+            image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
             preparation_root: None,
             events,
             gpu_inventory: None,
