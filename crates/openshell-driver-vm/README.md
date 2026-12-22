@@ -275,3 +275,25 @@ openshell-driver-vm preflight                                                   
 ```
 
 `settings_from_table` in `src/settings.rs` is the only place the table is parsed and validated. `serve` exits 78 on an invalid table. A setting the table leaves unset still falls back to the driver's environment variable (for example `OPENSHELL_VM_UPSTREAM_PROXY`), as it did when the gateway passed flags. The sandbox runtime path has no environment override. A `false` or an empty list in the table counts as unset for `enable_bind_mounts`, `provider_spiffe_allow_guest_tcp` and `nat64_prefixes`, so the environment can still enable them; an environment `false` for the two proxy acknowledgements means unset. The table rejects `guest_tls_ca`, `gateway_port` and the admission keys, which the gateway supplies in `Configure`. The driver binds its socket and answers `GetLaunchInfo` at once, but `ComputeDriver` calls return `UNAVAILABLE` and no VM state is created until `Configure` succeeds. `preflight` validates the table and exits.
+
+## Building on the driver
+
+A crate that owns its process (another executable around the driver, with services and state of its own) builds
+the driver and serves it itself. The pieces `openshell-driver-vm`'s own executable is made of are public as
+`openshell_driver_vm::cli`:
+
+- `Args`: the command line. `Args::driver_config()` is the `VmDriverConfig` it describes,
+  `Args::listen_mode()` where to serve (`ListenMode`), `Args::install_tracing()` starts logging and tracing,
+  and `Args::is_internal_worker()` tells a worker the driver started from the driver.
+- `run_internal_mode(&args)` runs the job of such a worker (image preparation or a VM launch) and returns `None`
+  for the driver itself. The driver runs its own executable as the worker, so an executable around the driver
+  handles it first and starts no services of its own in a worker.
+- `listener`: the Unix socket helpers, including `AuthenticatedUnixIncoming`, which only accepts the gateway's
+  pid, and `shutdown_signal`.
+- `run(args)` is all of those put together: it is what `openshell-driver-vm` does.
+
+The driver itself is `VmDriver::new(config)`, which implements `ComputeDriver`.
+
+`--launcher-bin` (`OPENSHELL_VM_LAUNCHER_BIN`) names the program the driver runs for every VM and for image
+preparation, in place of its own executable. It gets the same `--internal-run-vm` and
+`--internal-prepare-image` arguments. The standalone driver accepts it; `serve` does not.

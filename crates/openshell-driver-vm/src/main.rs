@@ -14,18 +14,19 @@ use std::path::PathBuf;
 use tokio::net::UnixListener;
 use tracing::info;
 
-mod listener;
+pub mod listener;
 mod serve;
 use listener::{
     AuthenticatedUnixIncoming, prepare_compute_driver_socket, restrict_socket_permissions,
     shutdown_signal,
 };
 
+/// The VM driver's command line.
 #[derive(Parser, Debug)]
 #[command(name = "openshell-driver-vm")]
 #[command(version = VERSION)]
 #[allow(clippy::struct_excessive_bools)]
-struct Args {
+pub struct Args {
     /// Operator-owned JSON policy; omitted means driver config disabled and labels required.
     #[arg(
         long,
@@ -296,44 +297,193 @@ struct Args {
 
     #[arg(long, hide = true)]
     vm_mount: Vec<String>,
+
+    /// Program the driver runs for every VM and for image preparation, in
+    /// place of its own executable. It receives the same `--internal-run-vm`
+    /// and `--internal-prepare-image` arguments the driver passes itself.
+    #[arg(long, env = "OPENSHELL_VM_LAUNCHER_BIN")]
+    pub launcher_bin: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+impl Args {
+    /// Whether this process is a worker the driver started (image preparation
+    /// or a VM launch), not the driver.
+    ///
+    /// The driver runs its own binary as the worker, so a crate built on this
+    /// one must not start its own services (listeners, cgroup setup) there.
+    #[must_use]
+    pub fn is_internal_worker(&self) -> bool {
+        self.internal_prepare_image.is_some() || self.internal_run_vm
+    }
+
+    /// The driver's configuration from these arguments.
+    pub fn driver_config(&self) -> std::result::Result<VmDriverConfig, String> {
+        Ok(VmDriverConfig {
+            shared_supervisor: None,
+            allow_driver_config: self.admission_config_json.allow_driver_config,
+            resource_admission: self.admission_config_json.resource_admission.clone(),
+            grpc_endpoint: self
+                .grpc_endpoint
+                .clone()
+                .ok_or_else(|| "OPENSHELL_GRPC_ENDPOINT is required".to_string())?,
+            supervisor_otlp: self.otlp.supervisor_otlp(),
+            supervisor_gateway_name: self.gateway_name.clone(),
+            state_dir: self.state_dir.clone(),
+            launcher_bin: self.launcher_bin.clone(),
+            default_image: self.default_image.clone(),
+            bootstrap_image: self.bootstrap_image.clone(),
+            kernel_path: self.kernel_path.clone(),
+            sandbox_runtime_path: self
+                .sandbox_runtime_path
+                .clone()
+                .filter(|path| !path.as_os_str().is_empty()),
+            bootstrap_extraction_max_bytes: self.bootstrap_extraction_max_bytes,
+            log_level: self.log_level.clone(),
+            krun_log_level: self.krun_log_level,
+            vcpus: self.vcpus,
+            mem_mib: self.mem_mib,
+            overlay_disk_mib: self.overlay_disk_mib,
+            guest_tls_ca: self.guest_tls_ca.clone(),
+            guest_tls_cert: self.guest_tls_cert.clone(),
+            guest_tls_key: self.guest_tls_key.clone(),
+            additional_ca_bundle: self.additional_ca_bundle.clone(),
+            additional_ca_digest: self.additional_ca_digest.clone(),
+            additional_ca_certificate_count: self.additional_ca_certificate_count,
+            additional_ca_snapshot: None,
+            upstream_proxy: openshell_core::UpstreamProxyConfig {
+                https_proxy: self.upstream_proxy.clone(),
+                no_proxy: self.upstream_no_proxy.clone(),
+                proxy_auth_file: self.upstream_proxy_auth_file.clone(),
+                proxy_auth_allow_insecure: self.upstream_proxy_auth_allow_insecure.then_some(true),
+                proxy_connect_by_hostname: self
+                    .upstream_proxy_connect_by_hostname
+                    .then_some(true),
+            },
+            proxy_ca_bundle: self.upstream_proxy_ca_bundle.clone(),
+            ipv6_egress: openshell_core::SupervisorIpv6EgressConfig {
+                policy_dns_ipv6_egress: self.policy_dns_ipv6_egress,
+                nat64_prefixes: self.nat64_prefixes.clone(),
+            },
+            provider_spiffe_workload_api_tcp_endpoint: self
+                .provider_spiffe_workload_api_tcp_endpoint
+                .clone(),
+            provider_spiffe_allow_guest_tcp: self.provider_spiffe_allow_guest_tcp,
+            gpu_enabled: self.gpu,
+            gpu_mem_mib: self.gpu_mem_mib,
+            gpu_vcpus: self.gpu_vcpus,
+            sandbox_uid: self.sandbox_uid,
+            sandbox_gid: self.sandbox_gid,
+            rootfs_tar_staging_dir: self.rootfs_tar_staging_dir.clone(),
+            rootfs_tar_max_bytes: self.rootfs_tar_max_bytes,
+            enable_bind_mounts: self.enable_bind_mounts,
+        })
+    }
+
+    /// Where the driver serves the gateway, from these arguments.
+    pub fn listen_mode(&self) -> std::result::Result<ListenMode, String> {
+        if let Some(socket_path) = self.bind_socket.clone() {
+            if self.expected_peer_pid.is_none() && !self.allow_same_uid_peer {
+                return Err(
+                    "--expected-peer-pid is required with --bind-socket; use --allow-same-uid-peer only for local development"
+                        .to_string(),
+                );
+            }
+            return Ok(ListenMode::Unix {
+                socket_path,
+                expected_peer_pid: self.expected_peer_pid,
+            });
+        }
+
+        if !self.allow_unauthenticated_tcp {
+            return Err(
+                "--bind-socket is required; unauthenticated TCP mode is disabled unless --allow-unauthenticated-tcp is set for local development"
+                    .to_string(),
+            );
+        }
+
+        let Some(bind_address) = self.bind_address else {
+            return Err("--bind-address is required with --allow-unauthenticated-tcp".to_string());
+        };
+
+        Ok(ListenMode::Tcp(bind_address))
+    }
+
+    /// Start the driver's tracing and logging. Keep the result alive for as
+    /// long as the process runs.
+    #[must_use]
+    pub fn install_tracing(&self) -> impl Sized {
+        let guard = openshell_otel::install_driver_tracing(
+            openshell_driver_vm::otel_tracing::TRACING,
+            openshell_otel::DriverTracingConfig {
+                endpoint: self.otlp.endpoint.as_deref(),
+                protocol: self.otlp.protocol.into(),
+                ca_file: self.otlp.ca_file.as_deref(),
+                cert_file: self.otlp.cert_file.as_deref(),
+                key_file: self.otlp.key_file.as_deref(),
+                tls_reload_interval: self.otlp.tls_reload_interval(),
+                gateway_name: self.gateway_name.as_deref(),
+                service_version: VERSION,
+                log_level: &self.log_level,
+                ansi: openshell_core::color::stdout_ansi(),
+            },
+        );
+        self.otlp.warn_deprecated();
+        guard
+    }
+}
+
+/// Where the driver serves the gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenMode {
+    /// A private Unix socket whose peer is checked.
+    Unix {
+        socket_path: PathBuf,
+        expected_peer_pid: Option<u32>,
+    },
+    /// Unauthenticated TCP, for local development.
+    Tcp(SocketAddr),
+}
+
+/// Run the job a worker process was started for: image preparation or a VM
+/// launch. `None` when `args` ask for neither, that is, when this process is
+/// the driver.
+pub async fn run_internal_mode(args: &Args) -> Option<Result<()>> {
+    if let Some(request) = &args.internal_prepare_image {
+        return Some(
+            openshell_driver_vm::driver::run_image_preparation_worker(request)
+                .await
+                .map_err(|error| miette::miette!("{error}")),
+        );
+    }
+    if args.internal_run_vm {
+        return Some(
+            build_vm_launch_config(args)
+                .and_then(|config| run_vm(&config).map_err(|err| err.to_string()))
+                .map_err(|err| miette::miette!("{err}")),
+        );
+    }
+    None
+}
+
+/// Run the `openshell-driver-vm` executable: the launched mode (`serve`,
+/// `preflight`) when the command line asks for it, else [`run`] with the
+/// arguments parsed from the command line.
+pub async fn main() -> Result<()> {
     if let Some(code) = serve::dispatch().await {
         std::process::exit(code);
     }
-    let args = Args::parse();
-    if let Some(request) = args.internal_prepare_image {
-        openshell_driver_vm::driver::run_image_preparation_worker(&request)
-            .await
-            .map_err(|error| miette::miette!("{error}"))?;
-        return Ok(());
-    }
-    if args.internal_run_vm {
-        let config = build_vm_launch_config(&args).map_err(|err| miette::miette!("{err}"))?;
-        run_vm(&config).map_err(|err| miette::miette!("{err}"))?;
-        return Ok(());
+    run(Args::parse()).await
+}
+
+/// Run the VM compute driver with `args` until it is shut down: the
+/// executable's whole job, built from the pieces this module exports.
+pub async fn run(args: Args) -> Result<()> {
+    if let Some(result) = run_internal_mode(&args).await {
+        return result;
     }
 
-    let _tracing = openshell_otel::install_driver_tracing(
-        openshell_driver_vm::otel_tracing::TRACING,
-        openshell_otel::DriverTracingConfig {
-            endpoint: args.otlp.endpoint.as_deref(),
-            protocol: args.otlp.protocol.into(),
-            ca_file: args.otlp.ca_file.as_deref(),
-            cert_file: args.otlp.cert_file.as_deref(),
-            key_file: args.otlp.key_file.as_deref(),
-            tls_reload_interval: args.otlp.tls_reload_interval(),
-            gateway_name: args.gateway_name.as_deref(),
-            service_version: VERSION,
-            log_level: &args.log_level,
-            ansi: openshell_core::color::stdout_ansi(),
-        },
-    );
-    args.otlp.warn_deprecated();
-
-    let listen_mode = compute_driver_listen_mode(&args).map_err(|err| miette::miette!("{err}"))?;
+    let _tracing = args.install_tracing();
+    let listen_mode = args.listen_mode().map_err(|err| miette::miette!("{err}"))?;
 
     // Arm procguard so that if the gateway is killed (SIGKILL or crash)
     // we also die. Without this the driver is reparented to init and
@@ -352,70 +502,14 @@ async fn main() -> Result<()> {
     let host_supervisor = openshell_driver_vm::driver::require_host_supervisor_from_env()
         .map_err(|err| miette::miette!("{err}"))?;
 
-    let supervisor_otlp = args.otlp.supervisor_otlp();
-    let driver = VmDriver::new(VmDriverConfig {
-        shared_supervisor: None,
-        allow_driver_config: args.admission_config_json.allow_driver_config,
-        resource_admission: args.admission_config_json.resource_admission.clone(),
-        grpc_endpoint: args
-            .grpc_endpoint
-            .ok_or_else(|| miette::miette!("OPENSHELL_GRPC_ENDPOINT is required"))?,
-        supervisor_otlp,
-        supervisor_gateway_name: args.gateway_name.clone(),
-        state_dir: args.state_dir.clone(),
-        launcher_bin: None,
-        default_image: args.default_image.clone(),
-        bootstrap_image: args.bootstrap_image.clone(),
-        kernel_path: args.kernel_path,
-        sandbox_runtime_path: args
-            .sandbox_runtime_path
-            .clone()
-            .filter(|path| !path.as_os_str().is_empty()),
-        bootstrap_extraction_max_bytes: args.bootstrap_extraction_max_bytes,
-        log_level: args.log_level.clone(),
-        krun_log_level: args.krun_log_level,
-        vcpus: args.vcpus,
-        mem_mib: args.mem_mib,
-        overlay_disk_mib: args.overlay_disk_mib,
-        guest_tls_ca: args.guest_tls_ca.clone(),
-        guest_tls_cert: args.guest_tls_cert.clone(),
-        guest_tls_key: args.guest_tls_key.clone(),
-        additional_ca_bundle: args.additional_ca_bundle.clone(),
-        additional_ca_digest: args.additional_ca_digest.clone(),
-        additional_ca_certificate_count: args.additional_ca_certificate_count,
-        additional_ca_snapshot: None,
-        upstream_proxy: openshell_core::UpstreamProxyConfig {
-            https_proxy: args.upstream_proxy.clone(),
-            no_proxy: args.upstream_no_proxy.clone(),
-            proxy_auth_file: args.upstream_proxy_auth_file.clone(),
-            proxy_auth_allow_insecure: args.upstream_proxy_auth_allow_insecure.then_some(true),
-            proxy_connect_by_hostname: args.upstream_proxy_connect_by_hostname.then_some(true),
-        },
-        proxy_ca_bundle: args.upstream_proxy_ca_bundle.clone(),
-        ipv6_egress: openshell_core::SupervisorIpv6EgressConfig {
-            policy_dns_ipv6_egress: args.policy_dns_ipv6_egress,
-            nat64_prefixes: args.nat64_prefixes.clone(),
-        },
-        provider_spiffe_workload_api_tcp_endpoint: args
-            .provider_spiffe_workload_api_tcp_endpoint
-            .clone(),
-        provider_spiffe_allow_guest_tcp: args.provider_spiffe_allow_guest_tcp,
-        gpu_enabled: args.gpu,
-        gpu_mem_mib: args.gpu_mem_mib,
-        gpu_vcpus: args.gpu_vcpus,
-        sandbox_uid: args.sandbox_uid,
-        sandbox_gid: args.sandbox_gid,
-        rootfs_tar_staging_dir: args.rootfs_tar_staging_dir.clone(),
-        rootfs_tar_max_bytes: args.rootfs_tar_max_bytes,
-        enable_bind_mounts: args.enable_bind_mounts,
-    })
-    .await
-    .map_err(|err| miette::miette!("{err}"))?
-    .with_host_supervisor_command(host_supervisor, Vec::new());
+    let driver = VmDriver::new(args.driver_config().map_err(|err| miette::miette!("{err}"))?)
+        .await
+        .map_err(|err| miette::miette!("{err}"))?
+        .with_host_supervisor_command(host_supervisor, Vec::new());
 
     let socket_cleanup = driver.clone();
     let result = match listen_mode {
-        ComputeDriverListenMode::Unix {
+        ListenMode::Unix {
             socket_path,
             expected_peer_pid,
         } => {
@@ -436,7 +530,7 @@ async fn main() -> Result<()> {
             let _ = std::fs::remove_file(&socket_path);
             result
         }
-        ComputeDriverListenMode::Tcp(bind_address) => {
+        ListenMode::Tcp(bind_address) => {
             info!(address = %bind_address, "Starting unauthenticated dev vm compute driver");
             tonic::transport::Server::builder()
                 .layer(openshell_otel::compute_driver_rpc_layer())
@@ -450,42 +544,6 @@ async fn main() -> Result<()> {
     result
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ComputeDriverListenMode {
-    Unix {
-        socket_path: PathBuf,
-        expected_peer_pid: Option<u32>,
-    },
-    Tcp(SocketAddr),
-}
-
-fn compute_driver_listen_mode(args: &Args) -> std::result::Result<ComputeDriverListenMode, String> {
-    if let Some(socket_path) = args.bind_socket.clone() {
-        if args.expected_peer_pid.is_none() && !args.allow_same_uid_peer {
-            return Err(
-                "--expected-peer-pid is required with --bind-socket; use --allow-same-uid-peer only for local development"
-                    .to_string(),
-            );
-        }
-        return Ok(ComputeDriverListenMode::Unix {
-            socket_path,
-            expected_peer_pid: args.expected_peer_pid,
-        });
-    }
-
-    if !args.allow_unauthenticated_tcp {
-        return Err(
-            "--bind-socket is required; unauthenticated TCP mode is disabled unless --allow-unauthenticated-tcp is set for local development"
-                .to_string(),
-        );
-    }
-
-    let Some(bind_address) = args.bind_address else {
-        return Err("--bind-address is required with --allow-unauthenticated-tcp".to_string());
-    };
-
-    Ok(ComputeDriverListenMode::Tcp(bind_address))
-}
 
 fn build_vm_launch_config(args: &Args) -> std::result::Result<VmLaunchConfig, String> {
     let root_disk = args
@@ -556,7 +614,7 @@ fn build_vm_launch_config(args: &Args) -> std::result::Result<VmLaunchConfig, St
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, ComputeDriverListenMode, compute_driver_listen_mode};
+    use super::{Args, ListenMode};
     use clap::Parser;
     use openshell_driver_vm::internal_worker::parse_vm_mount_arg;
     use std::path::PathBuf;
@@ -689,7 +747,7 @@ mod tests {
     #[test]
     fn listen_mode_rejects_default_tcp() {
         let args = Args::parse_from(["openshell-driver-vm"]);
-        let err = compute_driver_listen_mode(&args).expect_err("default TCP should be disabled");
+        let err = args.listen_mode().expect_err("default TCP should be disabled");
         assert!(err.contains("--bind-socket is required"));
     }
 
@@ -734,7 +792,7 @@ mod tests {
     fn listen_mode_rejects_bind_address_without_tcp_opt_in() {
         let args = Args::parse_from(["openshell-driver-vm", "--bind-address", "127.0.0.1:50061"]);
         let err =
-            compute_driver_listen_mode(&args).expect_err("TCP bind should require explicit opt-in");
+            args.listen_mode().expect_err("TCP bind should require explicit opt-in");
         assert!(err.contains("--allow-unauthenticated-tcp"));
     }
 
@@ -742,7 +800,7 @@ mod tests {
     fn listen_mode_requires_bind_address_with_tcp_opt_in() {
         let args = Args::parse_from(["openshell-driver-vm", "--allow-unauthenticated-tcp"]);
         let err =
-            compute_driver_listen_mode(&args).expect_err("TCP opt-in should require an address");
+            args.listen_mode().expect_err("TCP opt-in should require an address");
         assert!(err.contains("--bind-address is required"));
     }
 
@@ -755,8 +813,8 @@ mod tests {
             "127.0.0.1:50061",
         ]);
         assert_eq!(
-            compute_driver_listen_mode(&args).unwrap(),
-            ComputeDriverListenMode::Tcp("127.0.0.1:50061".parse().unwrap())
+            args.listen_mode().unwrap(),
+            ListenMode::Tcp("127.0.0.1:50061".parse().unwrap())
         );
     }
 
@@ -767,7 +825,7 @@ mod tests {
             "--bind-socket",
             "/tmp/compute-driver.sock",
         ]);
-        let err = compute_driver_listen_mode(&args)
+        let err = args.listen_mode()
             .expect_err("UDS should require gateway peer pid by default");
         assert!(err.contains("--expected-peer-pid is required"));
     }
@@ -782,8 +840,8 @@ mod tests {
             "42",
         ]);
         assert_eq!(
-            compute_driver_listen_mode(&args).unwrap(),
-            ComputeDriverListenMode::Unix {
+            args.listen_mode().unwrap(),
+            ListenMode::Unix {
                 socket_path: PathBuf::from("/tmp/compute-driver.sock"),
                 expected_peer_pid: Some(42),
             }
@@ -799,8 +857,8 @@ mod tests {
             "--allow-same-uid-peer",
         ]);
         assert_eq!(
-            compute_driver_listen_mode(&args).unwrap(),
-            ComputeDriverListenMode::Unix {
+            args.listen_mode().unwrap(),
+            ListenMode::Unix {
                 socket_path: PathBuf::from("/tmp/compute-driver.sock"),
                 expected_peer_pid: None,
             }
