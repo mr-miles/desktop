@@ -194,6 +194,7 @@ fn driver(root: &Path) -> VmDriver {
         events: broadcast::channel(WATCH_BUFFER).0,
         gpu_inventory: None,
         lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
+        shutdown: new_shutdown_state(),
     }
 }
 
