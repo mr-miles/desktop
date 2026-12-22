@@ -562,6 +562,22 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn launcher_bin_flag_selects_the_vm_launcher() {
+        let args = Args::parse_from([
+            "openshell-driver-vm",
+            "--launcher-bin",
+            "/opt/openshell/vm-launcher",
+        ]);
+        assert_eq!(
+            args.launcher_bin.as_deref(),
+            Some(PathBuf::from("/opt/openshell/vm-launcher").as_path())
+        );
+
+        let args = Args::parse_from(["openshell-driver-vm"]);
+        assert_eq!(args.launcher_bin, None, "the driver launches itself");
+    }
+
+    #[test]
     fn corporate_proxy_flags_parse_into_driver_settings() {
         let args = Args::parse_from([
             "openshell-driver-vm",

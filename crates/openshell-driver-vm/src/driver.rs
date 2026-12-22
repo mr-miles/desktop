@@ -14902,6 +14902,68 @@ while :; do sleep 0.05; done"#,
         driver
     }
 
+    #[test]
+    fn a_sandbox_view_names_its_state_from_the_process_and_condition() {
+        let sandbox = Sandbox {
+            id: "sb-1".to_string(),
+            name: "demo".to_string(),
+            workspace: "team".to_string(),
+            ..Default::default()
+        };
+        let state = |condition, launcher_pid, deleting| {
+            SandboxView::new(
+                &sandbox_snapshot(&sandbox, condition, false),
+                PathBuf::from("/state/sb-1"),
+                launcher_pid,
+                deleting,
+            )
+            .state
+        };
+        // The driver never reports Ready itself; a live launcher means running.
+        assert_eq!(state(provisioning_condition(), Some(7), false), "running");
+        assert_eq!(state(provisioning_condition(), None, false), "Starting");
+        assert_eq!(state(stopped_condition(), None, false), "stopped");
+        assert_eq!(
+            state(error_condition("ProcessExited", "exited"), None, false),
+            "ProcessExited"
+        );
+        assert_eq!(state(provisioning_condition(), Some(7), true), "deleting");
+
+        let view = SandboxView::new(
+            &sandbox_snapshot(&sandbox, provisioning_condition(), false),
+            PathBuf::from("/state/sb-1"),
+            Some(7),
+            false,
+        );
+        assert_eq!(
+            (
+                view.id.as_str(),
+                view.name.as_str(),
+                view.workspace.as_str()
+            ),
+            ("sb-1", "demo", "team")
+        );
+        assert_eq!(view.state_dir, PathBuf::from("/state/sb-1"));
+        assert_eq!(view.launcher_pid, Some(7));
+    }
+
+    #[tokio::test]
+    async fn sandbox_views_cover_every_registered_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = resolution_test_driver(dir.path());
+        let first = insert_named_record(&driver, "id-1", "demo", "team").await;
+        insert_named_record(&driver, "id-2", "demo", "other").await;
+
+        let mut views = driver.sandbox_views().await;
+        views.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids: Vec<_> = views.iter().map(|view| view.id.as_str()).collect();
+        assert_eq!(ids, ["id-1", "id-2"]);
+        assert_eq!(views[0].workspace, "team");
+        assert_eq!(views[0].state_dir, first);
+        assert_eq!(views[0].launcher_pid, None, "no process is registered");
+        assert_eq!(views[0].state, "unknown", "a record without a condition");
+    }
+
     #[tokio::test]
     async fn stop_targets_the_requested_id_when_two_workspaces_share_a_name() {
         let temp = tempfile::tempdir().unwrap();
