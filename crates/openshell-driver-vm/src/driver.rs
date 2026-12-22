@@ -107,7 +107,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
-use tracing::{Instrument as _, info, warn};
+use tracing::{Instrument as _, debug, info, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use url::{Host, Url};
 
@@ -257,9 +257,14 @@ const GUEST_IMAGE_CONFIG_DIR: &str = "openshell-image";
 const GUEST_IMAGE_OCI_LAYOUT_DIR: &str = "oci";
 const GUEST_IMAGE_OCI_REF: &str = "openshell";
 const IMAGE_EXPORT_ROOTFS_ARCHIVE: &str = "source-rootfs.tar";
-// Older registry cache entries were not bound to the downloaded manifest.
-const BOOTSTRAP_IMAGE_CACHE_LAYOUT_VERSION: &str = "sandbox-bootstrap-rootfs-ext4-v6";
-const PREPARED_IMAGE_CACHE_LAYOUT_VERSION: &str = "sandbox-prepared-rootfs-ext4-umoci-v4";
+// Older registry cache entries were not bound to the downloaded manifest, and
+// older entries of either kind have no image environment beside the disk.
+const BOOTSTRAP_IMAGE_CACHE_LAYOUT_VERSION: &str = "sandbox-bootstrap-rootfs-ext4-v7";
+const PREPARED_IMAGE_CACHE_LAYOUT_VERSION: &str = "sandbox-prepared-rootfs-ext4-umoci-v5";
+/// The image config's `Env`, written beside a cached disk before the disk is
+/// published, so every cache hit finds it. Rootfs-tar entries have none.
+const IMAGE_CACHE_ENV_FILE: &str = "image-env.json";
+const MAX_IMAGE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const IMAGE_IDENTITY_FILE: &str = "image-identity";
 const IMAGE_REFERENCE_FILE: &str = "image-reference";
 const IMAGE_PREP_INIT_MODE: &str = "image-prep";
@@ -282,6 +287,31 @@ struct RuntimeImagePlan {
     image_disk: Option<PathBuf>,
     image_identity: String,
     bootstrap_image_identity: String,
+}
+
+/// An image found in the local Docker or Podman engine.
+struct LocalContainerImage {
+    engine: Docker,
+    identity: String,
+    env: Vec<String>,
+    working_dir: Option<String>,
+}
+
+impl LocalContainerImage {
+    fn runtime(&self) -> ImageRuntime {
+        ImageRuntime {
+            env: self.env.clone(),
+            working_dir: self.working_dir.clone(),
+        }
+    }
+}
+
+/// What an image declares for its workload: the `Env` and `WorkingDir` of its
+/// configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ImageRuntime {
+    env: Vec<String>,
+    working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -338,6 +368,14 @@ impl std::fmt::Debug for VmNetworkSupervisorTrustSnapshot {
     }
 }
 
+/// The directory a workload starts in unless its image or the operator says
+/// otherwise: the one the guest init prepares for the sandbox account.
+pub const DEFAULT_WORKDIR: &str = "/sandbox";
+
+fn default_workdir() -> String {
+    DEFAULT_WORKDIR.to_string()
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
@@ -356,7 +394,14 @@ pub struct VmDriverConfig {
     /// Gateway name passed to supervisors for their telemetry.
     pub supervisor_gateway_name: Option<String>,
     pub state_dir: PathBuf,
+    /// Directory a workload starts in when its image declares none, and the
+    /// path linked to the image's directory when it declares another.
+    #[serde(default = "default_workdir")]
+    pub default_workdir: String,
     pub launcher_bin: Option<PathBuf>,
+    /// Where sandbox images come from; see [`crate::local_images`].
+    #[serde(default)]
+    pub local_image_source: crate::local_images::LocalImageSourceConfig,
     pub default_image: String,
     pub bootstrap_image: String,
     pub kernel_path: Option<PathBuf>,
@@ -447,7 +492,9 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("supervisor_otlp", &self.supervisor_otlp)
             .field("supervisor_gateway_name", &self.supervisor_gateway_name)
             .field("state_dir", &self.state_dir)
+            .field("default_workdir", &self.default_workdir)
             .field("launcher_bin", &self.launcher_bin)
+            .field("local_image_source", &self.local_image_source)
             .field("default_image", &self.default_image)
             .field("bootstrap_image", &self.bootstrap_image)
             .field("kernel_path", &self.kernel_path)
@@ -527,7 +574,9 @@ impl Default for VmDriverConfig {
             resource_admission:
                 openshell_core::resource_admission::ResourceAdmissionConfig::default(),
             state_dir: PathBuf::from("target/openshell-vm-driver"),
+            default_workdir: default_workdir(),
             launcher_bin: None,
+            local_image_source: crate::local_images::LocalImageSourceConfig::default(),
             default_image: String::new(),
             bootstrap_image: String::new(),
             kernel_path: None,
@@ -1238,6 +1287,8 @@ impl VmDriver {
         config.validate_sandbox_identity()?;
         config.validate_runtime_security_config()?;
         config.validate_bootstrap_image_config()?;
+        config.default_workdir = crate::image_workdir::validate_default_working_dir(&config.default_workdir)
+            .map_err(|err| format!("invalid default_workdir: {err}"))?;
         config.validate_rootfs_tar_config()?;
         if config.grpc_endpoint.trim().is_empty() {
             return Err("openshell endpoint is required".to_string());
@@ -1429,6 +1480,7 @@ impl VmDriver {
         runtime_descriptor: &SandboxRuntimeDescriptor,
         auth_bundle: &openshell_core::jwt::SupervisorAuthBundle,
         sandbox_owner: SandboxOwnerIdentity,
+        workdir: &str,
     ) -> Result<(Child, Option<fs::File>), Status> {
         // The destination CA is staged on the host before either resolving
         // the supervisor binary or spawning it. It never crosses into a VM
@@ -1498,7 +1550,7 @@ impl VmDriver {
             .arg("--auth-bundle-file")
             .arg(&auth_bundle_path)
             .arg("--workdir")
-            .arg("/sandbox")
+            .arg(workdir)
             .args(upstream_proxy_args)
             .args(network_trust_args)
             .args(self.config.ipv6_egress.supervisor_args())
@@ -1928,6 +1980,15 @@ impl VmDriver {
         };
         let image_identity = image_plan.image_identity.clone();
         self.ensure_provisioning_active(&sandbox.id).await?;
+        // The image's working directory, else the operator's default. Both were
+        // validated, the first when it was recorded and read back.
+        let image_workdir = read_cached_image_workdir(&self.config.state_dir, &image_identity)?;
+        let workdir = crate::image_workdir::effective_working_dir(
+            image_workdir.as_deref(),
+            Some(&self.config.default_workdir),
+        )
+        .unwrap_or_else(default_workdir);
+        let image_env = read_cached_image_env(&self.config.state_dir, &image_identity).await?;
         info!(
             sandbox_id = %sandbox.id,
             image_identity = %image_identity,
@@ -2097,6 +2158,23 @@ impl VmDriver {
             });
         }
 
+        // The guest init prepares only the default directory. Any other working
+        // directory (the image's, or a configured default) is made by a drop-in
+        // of the driver's own, which runs ahead of any an extension adds.
+        if workdir != DEFAULT_WORKDIR {
+            let link = crate::image_workdir::default_link(
+                Some(&self.config.default_workdir),
+                Some(&workdir),
+            );
+            plan.guest_init_dropins.insert(
+                0,
+                GuestInitDropin::new(
+                    crate::image_workdir::GUEST_DROPIN_NAME,
+                    crate::image_workdir::guest_dropin(&workdir, link.as_deref()),
+                ),
+            );
+        }
+
         // The mount manifest is always written, even when empty, so an
         // image-supplied manifest in the lowerdir can never drive guest mounts.
         if let Err(err) = inject_guest_init_dropins(&overlay_disk, &plan.guest_init_dropins)
@@ -2176,7 +2254,7 @@ impl VmDriver {
             control_port: VM_CONTROL_PORT,
             agent_uid: sandbox_owner_state.uid,
             agent_gid: sandbox_owner_state.gid,
-            child_env: merged_environment(&sandbox),
+            child_env: workload_environment(&sandbox, &image_env),
             gpu_requested: is_gpu,
         }
         .provision()
@@ -2306,6 +2384,7 @@ impl VmDriver {
                     &sandbox,
                     runtime_descriptor.clone(),
                     launch_authentication.supervisor.clone(),
+                    &workdir,
                 )
                 .await
             }
@@ -2317,6 +2396,7 @@ impl VmDriver {
                     &runtime_descriptor,
                     &launch_authentication.supervisor,
                     sandbox_owner_state,
+                    &workdir,
                 )
                 .await
                 .map(|(child, liveness)| {
@@ -3793,15 +3873,12 @@ impl VmDriver {
         // Read once, so the cache key and the rootfs come from the same bytes.
         let sandbox_binary = load_sandbox_binary(self.config.sandbox_runtime_path.as_deref())
             .map_err(Status::failed_precondition)?;
-        if let Some((engine, image_identity)) =
-            self.resolve_local_container_image(image_ref).await?
-        {
+        if let Some(local) = self.resolve_local_container_image(image_ref).await? {
             let result = self
                 .ensure_cached_local_image_rootfs_image(
                     sandbox_id,
                     image_ref,
-                    &engine,
-                    &image_identity,
+                    &local,
                     &sandbox_binary,
                 )
                 .await;
@@ -4019,9 +4096,31 @@ impl VmDriver {
     async fn resolve_local_container_image(
         &self,
         image_ref: &str,
-    ) -> Result<Option<(Docker, String)>, Status> {
+    ) -> Result<Option<LocalContainerImage>, Status> {
+        match self.config.local_image_source.route(image_ref) {
+            crate::local_images::ImageRoute::RegistryOnly => {
+                debug!(
+                    image_ref = %image_ref,
+                    "vm driver: image names a registry host, skipping the local engine"
+                );
+                return Ok(None);
+            }
+            crate::local_images::ImageRoute::EngineOnly => {
+                return self.resolve_engine_only_image(image_ref).await.map(Some);
+            }
+            crate::local_images::ImageRoute::EngineThenRegistry => {}
+        }
         let required_local_image = is_openshell_local_build_image_ref(image_ref);
-        let engine = match connect_local_container_engine().await {
+        let source = &self.config.local_image_source;
+        let engine = match if source.mode == crate::local_images::LocalImageSourceMode::Auto
+            && source.socket.is_none()
+        {
+            connect_local_container_engine().await
+        } else {
+            connect_configured_container_engine(&source.socket_candidates())
+                .await
+                .map(|(engine, _)| engine)
+        } {
             Some(engine) => engine,
             None if required_local_image => {
                 return Err(Status::failed_precondition(format!(
@@ -4067,7 +4166,19 @@ impl VmDriver {
                     image_identity = %image_identity,
                     "vm driver: resolved image from local container engine"
                 );
-                Ok(Some((engine, image_identity)))
+                let config = inspect.config.unwrap_or_default();
+                // The image is untrusted: a working directory the guest could
+                // not use counts as none.
+                let working_dir = config
+                    .working_dir
+                    .as_deref()
+                    .and_then(|raw| crate::image_workdir::normalize_working_dir(raw).ok().flatten());
+                Ok(Some(LocalContainerImage {
+                    engine,
+                    identity: image_identity,
+                    env: config.env.unwrap_or_default(),
+                    working_dir,
+                }))
             }
             Err(err) if is_docker_not_found_error(&err) && required_local_image => {
                 Err(Status::failed_precondition(format!(
@@ -4089,15 +4200,96 @@ impl VmDriver {
         }
     }
 
+    /// Find a local image for a name that has no registry host when the driver
+    /// routes images by name (`strict`). Such a name comes only from the
+    /// configured local engine, so a missing image is an error, never a registry
+    /// pull.
+    async fn resolve_engine_only_image(&self, image_ref: &str) -> Result<LocalContainerImage, Status> {
+        let qualified = crate::local_images::docker_hub_name(image_ref);
+        let source = &self.config.local_image_source;
+        if source.mode == crate::local_images::LocalImageSourceMode::Off {
+            return Err(Status::failed_precondition(format!(
+                "sandbox image '{image_ref}' has no registry host and local images are off \
+                 ({}=off); use a full registry name such as '{qualified}'",
+                crate::local_images::LOCAL_IMAGE_SOURCE_ENV
+            )));
+        }
+        let candidates = source.socket_candidates();
+        let Some((engine, socket)) = connect_configured_container_engine(&candidates).await else {
+            let tried = candidates
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Status::failed_precondition(format!(
+                "sandbox image '{image_ref}' has no registry host, so it must come from a local \
+                 container engine, but none answered on {tried} ({}={}); start one, set {}, or \
+                 use a full registry name such as '{qualified}'",
+                crate::local_images::LOCAL_IMAGE_SOURCE_ENV,
+                source.mode.as_str(),
+                crate::local_images::LOCAL_IMAGE_SOURCE_SOCKET_ENV,
+            )));
+        };
+        let socket = socket.display();
+
+        let inspect = match engine.inspect_image(image_ref).await {
+            Ok(inspect) => inspect,
+            Err(err) if is_docker_not_found_error(&err) => {
+                return Err(Status::failed_precondition(format!(
+                    "sandbox image '{image_ref}' is not in the local container engine at {socket}; build or \
+                     pull it there, or use a full registry name such as '{qualified}'"
+                )));
+            }
+            Err(err) => {
+                return Err(Status::failed_precondition(format!(
+                    "failed to inspect sandbox image '{image_ref}' in the local container engine at {socket}: {err}"
+                )));
+            }
+        };
+        if let Some(message) = local_image_platform_mismatch(
+            image_ref,
+            inspect.os.as_deref(),
+            inspect.architecture.as_deref(),
+        ) {
+            return Err(Status::failed_precondition(message));
+        }
+        let image_identity = inspect
+            .id
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "local container image '{image_ref}' inspect response has no image ID"
+                ))
+            })?;
+        info!(
+            image_ref = %image_ref,
+            image_identity = %image_identity,
+            socket = %socket,
+            "vm driver: resolved image from local container engine"
+        );
+        let config = inspect.config.unwrap_or_default();
+        // The image is untrusted: a working directory the guest could not use
+        // counts as none.
+        let working_dir = config
+            .working_dir
+            .as_deref()
+            .and_then(|raw| crate::image_workdir::normalize_working_dir(raw).ok().flatten());
+        Ok(LocalContainerImage {
+            engine,
+            identity: image_identity,
+            env: config.env.unwrap_or_default(),
+            working_dir,
+        })
+    }
+
     async fn ensure_cached_local_image_rootfs_image(
         &self,
         sandbox_id: &str,
         image_ref: &str,
-        docker: &Docker,
-        image_identity: &str,
+        local: &LocalContainerImage,
         sandbox_binary: &[u8],
     ) -> Result<String, Status> {
-        let cache_identity = bootstrap_image_cache_identity(image_identity, sandbox_binary);
+        let cache_identity = bootstrap_image_cache_identity(&local.identity, sandbox_binary);
         let image_path = image_cache_rootfs_image(&self.config.state_dir, &cache_identity);
 
         self.publish_platform_event(
@@ -4167,7 +4359,7 @@ impl VmDriver {
 
         self.build_cached_local_image_rootfs_image(
             sandbox_id,
-            docker,
+            local,
             image_ref,
             &cache_identity,
             sandbox_binary,
@@ -4184,15 +4376,12 @@ impl VmDriver {
         image_ref: &str,
         bootstrap_root_disk: &Path,
     ) -> Result<PreparedImageDisk, Status> {
-        if let Some((docker, image_identity)) =
-            self.resolve_local_container_image(image_ref).await?
-        {
+        if let Some(local) = self.resolve_local_container_image(image_ref).await? {
             return self
                 .ensure_prepared_local_image_disk(
                     sandbox_id,
                     image_ref,
-                    &docker,
-                    &image_identity,
+                    &local,
                     bootstrap_root_disk,
                 )
                 .await;
@@ -4212,11 +4401,10 @@ impl VmDriver {
         &self,
         sandbox_id: &str,
         image_ref: &str,
-        docker: &Docker,
-        image_identity: &str,
+        local: &LocalContainerImage,
         bootstrap_root_disk: &Path,
     ) -> Result<PreparedImageDisk, Status> {
-        let cache_identity = prepared_image_cache_identity(image_identity, &self.config);
+        let cache_identity = prepared_image_cache_identity(&local.identity, &self.config);
         let image_path = image_cache_rootfs_image(&self.config.state_dir, &cache_identity);
 
         if tokio::fs::metadata(&image_path).await.is_ok() {
@@ -4252,7 +4440,13 @@ impl VmDriver {
             ]),
         );
         if let Err(err) =
-            export_local_image_rootfs_to_path(docker, image_ref, &rootfs_archive).await
+            export_local_image_rootfs_to_path(&local.engine, image_ref, &rootfs_archive).await
+        {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return Err(err);
+        }
+        if let Err(err) =
+            write_cached_image_runtime(&self.config.state_dir, &cache_identity, &local.runtime()).await
         {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
@@ -4515,6 +4709,14 @@ impl VmDriver {
             "config",
         )
         .await?;
+        let image_env =
+            match read_registry_image_config(&layout_dir, &manifest.config, image_ref).await {
+                Ok(image_env) => image_env,
+                Err(err) => {
+                    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                    return Err(err);
+                }
+            };
 
         let total_layers = manifest.layers.len();
         let total_bytes: i64 = manifest.layers.iter().map(|layer| layer.size.max(0)).sum();
@@ -4549,6 +4751,12 @@ impl VmDriver {
 
         write_oci_layout_for_manifest(&layout_dir, GUEST_IMAGE_OCI_REF, &manifest)
             .map_err(|err| Status::internal(format!("write OCI layout failed: {err}")))?;
+        if let Err(err) =
+            write_cached_image_runtime(&self.config.state_dir, &cache_identity, &image_env).await
+        {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return Err(err);
+        }
 
         let payload = GuestImagePayload {
             image_ref: image_ref.to_string(),
@@ -4823,7 +5031,7 @@ impl VmDriver {
     async fn build_cached_local_image_rootfs_image(
         &self,
         sandbox_id: &str,
-        docker: &Docker,
+        local: &LocalContainerImage,
         image_ref: &str,
         image_identity: &str,
         sandbox_binary: &[u8],
@@ -4868,7 +5076,7 @@ impl VmDriver {
             ]),
         );
         if let Err(err) =
-            export_local_image_rootfs_to_path(docker, image_ref, &exported_rootfs).await
+            export_local_image_rootfs_to_path(&local.engine, image_ref, &exported_rootfs).await
         {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
@@ -4939,6 +5147,12 @@ impl VmDriver {
             return Err(Status::failed_precondition(err));
         }
 
+        if let Err(err) =
+            write_cached_image_runtime(&self.config.state_dir, image_identity, &local.runtime()).await
+        {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return Err(err);
+        }
         self.publish_prepared_image(&prepared_image, &image_path)
             .await?;
         let _ = tokio::fs::remove_dir_all(&staging_dir).await;
@@ -4986,7 +5200,7 @@ impl VmDriver {
             staging_dir = %staging_dir.display(),
             "vm driver: pulling registry image layers"
         );
-        if let Err(err) = self
+        let image_env = match self
             .pull_registry_image_rootfs(
                 sandbox_id,
                 client,
@@ -4998,14 +5212,17 @@ impl VmDriver {
             )
             .await
         {
-            warn!(
-                image_ref = %image_ref,
-                error = %err.message(),
-                "vm driver: pull_registry_image_rootfs failed"
-            );
-            let _ = remove_bootstrap_staging(&staging_dir).await;
-            return Err(err);
-        }
+            Ok(image_env) => image_env,
+            Err(err) => {
+                warn!(
+                    image_ref = %image_ref,
+                    error = %err.message(),
+                    "vm driver: pull_registry_image_rootfs failed"
+                );
+                let _ = remove_bootstrap_staging(&staging_dir).await;
+                return Err(err);
+            }
+        };
         info!(
             image_ref = %image_ref,
             "vm driver: image layers pulled, preparing rootfs image"
@@ -5088,6 +5305,7 @@ impl VmDriver {
             tokio::fs::create_dir_all(&cache_dir)
                 .await
                 .map_err(|err| Status::internal(format!("create image cache dir failed: {err}")))?;
+            write_cached_image_runtime(&self.config.state_dir, image_identity, &image_env).await?;
             self.publish_prepared_image(&prepared_image, &image_path)
                 .await
         }
@@ -5985,6 +6203,38 @@ async fn connect_local_container_engine() -> Option<Docker> {
     None
 }
 
+/// Connect to the first of `candidates` that answers, for a configured local
+/// image source. Podman serves the same Docker-compatible API, so both use one
+/// client.
+async fn connect_configured_container_engine(candidates: &[PathBuf]) -> Option<(Docker, PathBuf)> {
+    for socket in candidates {
+        if tokio::fs::metadata(socket).await.is_err() {
+            debug!(socket = %socket.display(), "vm driver: no local container engine socket");
+            continue;
+        }
+        let Some(path) = socket.to_str() else {
+            warn!(socket = %socket.display(), "vm driver: socket path is not UTF-8, skipping");
+            continue;
+        };
+        match Docker::connect_with_unix(path, 120, bollard::API_DEFAULT_VERSION) {
+            Ok(docker) => match docker.ping().await {
+                Ok(_) => return Some((docker, socket.clone())),
+                Err(err) => warn!(
+                    socket = %socket.display(),
+                    error = %err,
+                    "vm driver: local container engine socket did not answer"
+                ),
+            },
+            Err(err) => warn!(
+                socket = %socket.display(),
+                error = %err,
+                "vm driver: cannot connect to local container engine socket"
+            ),
+        }
+    }
+    None
+}
+
 fn detect_podman_socket() -> Option<PathBuf> {
     openshell_container_runtime::podman_socket::detect_socket()
 }
@@ -6341,7 +6591,7 @@ impl VmDriver {
         image_ref: &str,
         staging_dir: &Path,
         rootfs: &Path,
-    ) -> Result<(), Status> {
+    ) -> Result<ImageRuntime, Status> {
         retry_registry_request("authenticate with registry", || {
             client.auth(reference, auth, RegistryOperation::Pull)
         })
@@ -6360,6 +6610,21 @@ impl VmDriver {
                 "failed to pull vm sandbox image manifest '{image_ref}': {err}"
             ))
         })?;
+
+        // The config is small and carries the image `Env` the workload needs.
+        let config_layout = staging_dir.join("config");
+        download_registry_descriptor_blob_file(
+            client,
+            reference,
+            image_ref,
+            &config_layout,
+            &manifest.config,
+            "config",
+        )
+        .await?;
+        let image_env =
+            read_registry_image_config(&config_layout, &manifest.config, image_ref).await?;
+        let _ = remove_bootstrap_staging(&config_layout).await;
 
         tokio::fs::create_dir_all(rootfs)
             .await
@@ -6431,7 +6696,7 @@ impl VmDriver {
 
         remove_registry_layer_staging(staging_dir).await?;
 
-        Ok(())
+        Ok(image_env)
     }
 
     fn publish_registry_layer_progress(
@@ -6833,6 +7098,32 @@ fn merged_environment(sandbox: &Sandbox) -> HashMap<String, String> {
     if let Some(spec) = sandbox.spec.as_ref() {
         environment.extend(spec.environment.clone());
     }
+    environment
+}
+
+/// Session environment variables that `openshell-sandbox` derives from the
+/// running sandbox session unless the request environment explicitly sets them.
+/// Dropping them from image `Env` matches Docker, where image `Env` sits
+/// beneath the session defaults rather than overriding them.
+const SESSION_OWNED_IMAGE_ENV_KEYS: [&str; 4] = ["HOME", "USER", "SHELL", "TERM"];
+
+/// The workload environment: the image's `Env` under the template and spec
+/// environment. The image cannot set the reserved `OPENSHELL_` namespace or
+/// override the session-owned `HOME`/`USER`/`SHELL`/`TERM` defaults (matching
+/// Docker; explicit template or spec entries still override them). An entry
+/// without `=` sets nothing.
+fn workload_environment(sandbox: &Sandbox, image_env: &[String]) -> HashMap<String, String> {
+    let mut environment = image_env
+        .iter()
+        .filter_map(|entry| entry.split_once('='))
+        .filter(|(key, _)| {
+            !key.is_empty()
+                && !key.starts_with("OPENSHELL_")
+                && !SESSION_OWNED_IMAGE_ENV_KEYS.contains(key)
+        })
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect::<HashMap<_, _>>();
+    environment.extend(merged_environment(sandbox));
     environment
 }
 
@@ -7312,12 +7603,128 @@ fn image_cache_rootfs_image(root: &Path, image_identity: &str) -> PathBuf {
     image_cache_dir(root, image_identity).join(IMAGE_CACHE_ROOTFS_IMAGE)
 }
 
+fn image_cache_env_file(root: &Path, image_identity: &str) -> PathBuf {
+    image_cache_dir(root, image_identity).join(IMAGE_CACHE_ENV_FILE)
+}
+
+/// The `config.Env` entries of an OCI image config blob. An image without
+/// them has no environment of its own.
+fn oci_image_config_env(config: &[u8]) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct ImageConfigBlob {
+        #[serde(default)]
+        config: Option<ImageConfigSection>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ImageConfigSection {
+        #[serde(rename = "Env", default)]
+        env: Option<Vec<String>>,
+    }
+    let blob: ImageConfigBlob =
+        serde_json::from_slice(config).map_err(|err| format!("parse OCI image config: {err}"))?;
+    Ok(blob
+        .config
+        .and_then(|config| config.env)
+        .unwrap_or_default())
+}
+
+/// Record an image's `Env` beside its cache entry. Call it before publishing
+/// the disk: a published disk is what makes the entry a cache hit.
+async fn write_cached_image_env(
+    root: &Path,
+    image_identity: &str,
+    env: &[String],
+) -> Result<(), Status> {
+    let cache_dir = image_cache_dir(root, image_identity);
+    tokio::fs::create_dir_all(&cache_dir)
+        .await
+        .map_err(|err| Status::internal(format!("create image cache dir failed: {err}")))?;
+    let bytes = serde_json::to_vec(env)
+        .map_err(|err| Status::internal(format!("encode image environment: {err}")))?;
+    let destination = image_cache_env_file(root, image_identity);
+    let staged = cache_dir.join(format!(
+        "{IMAGE_CACHE_ENV_FILE}.tmp-{}",
+        unique_image_cache_suffix()
+    ));
+    tokio::fs::write(&staged, bytes)
+        .await
+        .map_err(|err| Status::internal(format!("write image environment: {err}")))?;
+    tokio::fs::rename(&staged, &destination)
+        .await
+        .map_err(|err| {
+            let _ = fs::remove_file(&staged);
+            Status::internal(format!("store image environment: {err}"))
+        })
+}
+
+/// The image `Env` recorded for a cache entry. Rootfs-tar entries carry no
+/// image config, so a missing record means no image environment.
+async fn read_cached_image_env(root: &Path, image_identity: &str) -> Result<Vec<String>, Status> {
+    match tokio::fs::read(image_cache_env_file(root, image_identity)).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+            Status::internal(format!("cached image environment is unreadable: {err}"))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(Status::internal(format!(
+            "read cached image environment: {err}"
+        ))),
+    }
+}
+
 fn image_cache_staging_dir(root: &Path, image_identity: &str) -> PathBuf {
     image_cache_root_dir(root).join(format!(
         "{}.staging-{}",
         sanitize_image_identity(image_identity),
         unique_image_cache_suffix()
     ))
+}
+
+/// The `Env` and `WorkingDir` of a config blob already downloaded and
+/// digest-verified into `layout_dir`.
+async fn read_registry_image_config(
+    layout_dir: &Path,
+    config: &OciDescriptor,
+    image_ref: &str,
+) -> Result<ImageRuntime, Status> {
+    let path = oci_layout_blob_path(layout_dir, &config.digest)
+        .map_err(|err| Status::failed_precondition(format!("invalid config digest: {err}")))?;
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|err| Status::internal(format!("stat OCI config blob failed: {err}")))?;
+    if metadata.len() > MAX_IMAGE_CONFIG_BYTES {
+        return Err(Status::failed_precondition(format!(
+            "vm sandbox image '{image_ref}': OCI image config exceeds {MAX_IMAGE_CONFIG_BYTES} bytes"
+        )));
+    }
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|err| Status::internal(format!("read OCI config blob failed: {err}")))?;
+    let invalid = |err: String| {
+        Status::failed_precondition(format!("vm sandbox image '{image_ref}': {err}"))
+    };
+    Ok(ImageRuntime {
+        env: oci_image_config_env(&bytes).map_err(invalid)?,
+        working_dir: crate::image_workdir::oci_config_working_dir(&bytes).map_err(invalid)?,
+    })
+}
+
+/// Record an image's `Env` and `WorkingDir` beside its cache entry, before
+/// the disk is published.
+async fn write_cached_image_runtime(
+    root: &Path,
+    image_identity: &str,
+    runtime: &ImageRuntime,
+) -> Result<(), Status> {
+    write_cached_image_env(root, image_identity, &runtime.env).await?;
+    crate::image_workdir::write_cached(&image_cache_dir(root, image_identity), runtime.working_dir.as_deref())
+        .map_err(|err| Status::internal(format!("store image working directory: {err}")))
+}
+
+/// The `WorkingDir` recorded for a cache entry; none for a rootfs archive or
+/// an image that declares none.
+fn read_cached_image_workdir(root: &Path, image_identity: &str) -> Result<Option<String>, Status> {
+    crate::image_workdir::read_cached(&image_cache_dir(root, image_identity))
+        .map_err(|err| Status::internal(format!("cached image working directory is unreadable: {err}")))
 }
 
 fn oci_layout_blobs_dir(layout_dir: &Path) -> PathBuf {
@@ -12092,6 +12499,149 @@ mod tests {
     }
 
     #[test]
+    fn workload_environment_layers_image_env_under_template_and_spec() {
+        let sandbox = Sandbox {
+            spec: Some(SandboxSpec {
+                environment: HashMap::from([
+                    ("A".to_string(), "spec".to_string()),
+                    ("TERM".to_string(), "screen-256color".to_string()),
+                ]),
+                template: Some(SandboxTemplate {
+                    environment: HashMap::from([
+                        ("A".to_string(), "template".to_string()),
+                        ("B".to_string(), "template".to_string()),
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let image_env = [
+            "A=image",
+            "B=image",
+            "C=image=with=equals",
+            "DUP=first",
+            "DUP=second",
+            "PATH=/opt/tool/bin:/usr/bin",
+            "EMPTY=",
+            "UNSET_ONLY",
+            "=nameless",
+            "OPENSHELL_SANDBOX=forged",
+            "HOME=/image/home",
+            "USER=imageuser",
+            "SHELL=/bin/zsh",
+            "TERM=xterm",
+        ]
+        .map(String::from);
+        let environment = workload_environment(&sandbox, &image_env);
+        assert_eq!(
+            environment,
+            HashMap::from([
+                ("A".to_string(), "spec".to_string()),
+                ("B".to_string(), "template".to_string()),
+                ("C".to_string(), "image=with=equals".to_string()),
+                ("DUP".to_string(), "second".to_string()),
+                ("PATH".to_string(), "/opt/tool/bin:/usr/bin".to_string()),
+                ("EMPTY".to_string(), String::new()),
+                ("TERM".to_string(), "screen-256color".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn workload_environment_without_image_env_is_the_request_environment() {
+        let sandbox = Sandbox {
+            spec: Some(SandboxSpec {
+                environment: HashMap::from([("A".to_string(), "spec".to_string())]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            workload_environment(&sandbox, &[]),
+            merged_environment(&sandbox)
+        );
+    }
+
+    #[test]
+    fn oci_image_config_env_reads_config_env() {
+        let config = br#"{"architecture":"arm64","os":"linux","config":{"Env":["PATH=/opt/tool/bin:/usr/bin","LANG=C.UTF-8"],"User":"1000"},"rootfs":{"type":"layers","diff_ids":[]}}"#;
+        assert_eq!(
+            oci_image_config_env(config).unwrap(),
+            ["PATH=/opt/tool/bin:/usr/bin", "LANG=C.UTF-8"]
+        );
+        assert!(
+            oci_image_config_env(br#"{"os":"linux"}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            oci_image_config_env(br#"{"config":{}}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            oci_image_config_env(br#"{"config":{"Env":null}}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(oci_image_config_env(b"config").is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_image_env_round_trips_and_defaults_to_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = "sha256:image";
+        assert!(
+            read_cached_image_env(root.path(), identity)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an entry without a record, such as a rootfs tar, has no image environment"
+        );
+        let env = ["PATH=/opt/tool/bin:/usr/bin".to_string()];
+        write_cached_image_env(root.path(), identity, &env)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_cached_image_env(root.path(), identity).await.unwrap(),
+            env
+        );
+        let leftovers = fs::read_dir(image_cache_dir(root.path(), identity))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(leftovers, [IMAGE_CACHE_ENV_FILE]);
+
+        fs::write(image_cache_env_file(root.path(), identity), b"not json").unwrap();
+        let error = read_cached_image_env(root.path(), identity)
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("unreadable"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_registry_image_config_rejects_oversized_config() {
+        let layout = tempfile::tempdir().unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let blob_path = oci_layout_blob_path(layout.path(), &digest).unwrap();
+        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        let file = fs::File::create(&blob_path).unwrap();
+        file.set_len(MAX_IMAGE_CONFIG_BYTES + 1).unwrap();
+        let descriptor = OciDescriptor {
+            media_type: "application/vnd.oci.image.config.v1+json".to_string(),
+            digest,
+            size: i64::try_from(MAX_IMAGE_CONFIG_BYTES + 1).unwrap(),
+            ..Default::default()
+        };
+        let error = read_registry_image_config(layout.path(), &descriptor, "test:latest")
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("exceeds"), "{error}");
+    }
+
+    #[test]
     fn build_guest_environment_sets_sandbox_boot_metadata() {
         let config = VmDriverConfig {
             grpc_endpoint: "http://127.0.0.1:8080".to_string(),
@@ -13261,7 +13811,7 @@ mod tests {
         assert_eq!(
             image_account,
             format!(
-                "sandbox-prepared-rootfs-ext4-umoci-v4:openshell-{}:image-account:{image_hash}",
+                "sandbox-prepared-rootfs-ext4-umoci-v5:openshell-{}:image-account:{image_hash}",
                 openshell_core::VERSION
             )
         );
@@ -13315,7 +13865,7 @@ mod tests {
     fn bootstrap_image_cache_identity_includes_rootfs_layout_version_and_guest_runtime() {
         let identity = bootstrap_image_cache_identity("sha256:bootstrap-image", b"sandbox");
         assert!(identity.starts_with(&format!(
-            "sandbox-bootstrap-rootfs-ext4-v6:openshell-{}:guest-",
+            "sandbox-bootstrap-rootfs-ext4-v7:openshell-{}:guest-",
             openshell_core::VERSION
         )));
         assert!(identity.ends_with(&compute_bytes_sha256_hex(b"sha256:bootstrap-image")));

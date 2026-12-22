@@ -178,8 +178,14 @@ The driver verifies the downloaded manifest against that digest before downloadi
 layers. For multi-platform images, it verifies the index and then the selected
 platform manifest. Digest-pinned requests retain the caller's digest.
 Cache keys hash source identities to keep cache and staging filenames bounded.
-Bootstrap cache layout v6 and prepared-image layout v4 rebuild older entries on
+Bootstrap cache layout v7 and prepared-image layout v5 rebuild older entries on
 first use; older cache files remain on disk but are not reused for registry images.
+The driver records the image config's `Env` beside each cached disk and gives it
+to the workload beneath the sandbox template and spec `environment`. The image
+cannot set `OPENSHELL_*` variables or override the session defaults (`HOME`,
+`USER`, `SHELL`, `TERM`), matching Docker; explicit template or spec entries
+still override them. A rootfs tar has no image config, so its workload receives
+only the requested environment.
 Both caches are scoped by source image identity and OpenShell version, so an
 OpenShell upgrade builds a fresh guest rootfs instead of reusing one with an old
 embedded supervisor. Host-side bootstrap layer assembly preserves relative
@@ -297,3 +303,33 @@ The driver itself is `VmDriver::new(config)`, which implements `ComputeDriver`.
 `--launcher-bin` (`OPENSHELL_VM_LAUNCHER_BIN`) names the program the driver runs for every VM and for image
 preparation, in place of its own executable. It gets the same `--internal-run-vm` and
 `--internal-prepare-image` arguments. The standalone driver accepts it; `serve` does not.
+
+## Local images
+
+By default the driver asks the local container engine for every image name and falls back to the registry, so a
+stale local copy can stand in for a registry image. With `--local-image-source-strict`
+(`OPENSHELL_VM_LOCAL_IMAGE_SOURCE_STRICT`) the name decides: one with a registry host (a first component with a `.` or
+a `:`, such as `ghcr.io/org/app` or `192.168.1.239:5000/app`) always comes from that registry and never probes an
+engine; one without (`app:latest`, `localhost/app`) comes only from the local engine, and is an error if it is missing
+there. There is no implicit Docker Hub.
+
+`--local-image-source` (`OPENSHELL_VM_LOCAL_IMAGE_SOURCE`: `auto`, `docker`, `podman` or `off`) and
+`--local-image-source-socket` (`OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET`, a path or `unix://` URL) choose the engine.
+With the defaults the driver connects as before (`DOCKER_HOST`, then Podman's socket). The launched mode does not take
+these settings.
+
+## Image working directory
+
+A workload starts in the `WorkingDir` its image declares, as it does under Docker or Podman, and not always in
+`/sandbox`. The driver reads it from the image configuration (a registry image's config blob or a local engine's
+inspect data), keeps it beside the cached disk (`image-workdir`), and passes it to the host supervisor as `--workdir`,
+which starts the workload there, makes it the workload's `HOME` and grants it in the filesystem policy. The image is
+untrusted: a directory that is not absolute, contains `..`, or is one the guest owns (`/proc`, `/sys`, `/dev`,
+`/opt/openshell`, `/.openshell`) counts as none.
+
+A directory other than `/sandbox` is made by a guest init drop-in (`05-image-workdir.sh`, written by the driver and
+run by `vm-init` before the supervisor starts). It creates the directory without following symlinks, hands it to the
+sandbox account, and sets that account's home to it. The account's home changes only when OpenShell created the
+account. An image with no `WORKDIR` uses `--default-workdir` (`OPENSHELL_VM_DEFAULT_WORKDIR`, default `/sandbox`).
+When an image's directory differs from the default, the default becomes a symlink to it, unless the image put files
+in the default. The launched mode uses `/sandbox`.

@@ -33,6 +33,10 @@ mod layer_applier;
 #[cfg(feature = "compute-driver")]
 pub mod lifecycle;
 #[cfg(feature = "compute-driver")]
+pub mod local_images;
+#[cfg(feature = "compute-driver")]
+pub mod image_workdir;
+#[cfg(feature = "compute-driver")]
 pub mod otel_tracing;
 #[cfg(feature = "compute-driver")]
 pub mod procguard;

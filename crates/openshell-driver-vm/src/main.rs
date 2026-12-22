@@ -114,6 +114,11 @@ pub struct Args {
     #[arg(long, env = "OPENSHELL_VM_BOOTSTRAP_IMAGE", default_value = "")]
     bootstrap_image: String,
 
+    /// Directory a workload starts in when its image declares none; the path
+    /// linked to the image's directory when it declares another.
+    #[arg(long, env = "OPENSHELL_VM_DEFAULT_WORKDIR", default_value = "/sandbox")]
+    default_workdir: String,
+
     #[arg(long)]
     kernel_path: Option<PathBuf>,
     /// Host path to the static Linux `openshell-sandbox` binary installed in
@@ -303,6 +308,22 @@ pub struct Args {
     /// and `--internal-prepare-image` arguments the driver passes itself.
     #[arg(long, env = "OPENSHELL_VM_LAUNCHER_BIN")]
     pub launcher_bin: Option<PathBuf>,
+
+    /// Which local container engine to ask for images: `auto` (Docker's
+    /// default socket, then Podman's), `docker`, `podman` or `off`.
+    #[arg(long, env = "OPENSHELL_VM_LOCAL_IMAGE_SOURCE", default_value = "auto")]
+    local_image_source: String,
+
+    /// Socket of the local container engine (a path or `unix://` URL),
+    /// replacing the mode's defaults.
+    #[arg(long, env = "OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET")]
+    local_image_source_socket: Option<String>,
+
+    /// Route an image by its name: one with a registry host always comes from
+    /// that registry, one without only from the local engine. Without this, the
+    /// local engine is asked first for every name and the registry is the fallback.
+    #[arg(long, env = "OPENSHELL_VM_LOCAL_IMAGE_SOURCE_STRICT")]
+    local_image_source_strict: bool,
 }
 
 impl Args {
@@ -329,7 +350,13 @@ impl Args {
             supervisor_otlp: self.otlp.supervisor_otlp(),
             supervisor_gateway_name: self.gateway_name.clone(),
             state_dir: self.state_dir.clone(),
+            default_workdir: self.default_workdir.clone(),
             launcher_bin: self.launcher_bin.clone(),
+            local_image_source: openshell_driver_vm::local_images::LocalImageSourceConfig::parse(
+                &self.local_image_source,
+                self.local_image_source_socket.as_deref(),
+            )?
+            .with_strict(self.local_image_source_strict),
             default_image: self.default_image.clone(),
             bootstrap_image: self.bootstrap_image.clone(),
             kernel_path: self.kernel_path.clone(),
