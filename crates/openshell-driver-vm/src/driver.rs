@@ -14541,6 +14541,73 @@ while :; do sleep 0.05; done"#,
         sandbox
     }
 
+    #[test]
+    fn the_operator_can_raise_the_largest_vm_a_sandbox_may_ask_for() {
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.vcpus = 2;
+        driver.config.mem_mib = 2048;
+
+        // Unset, a sandbox may not ask for more than the default size.
+        for (cpu, memory) in [("3", ""), ("", "3Gi")] {
+            create_error(&driver, &sandbox_with_limits(cpu, memory));
+        }
+
+        driver.config.max_vcpus = Some(8);
+        driver.config.max_mem_mib = Some(8192);
+        for (cpu, memory) in [("8", ""), ("", "8Gi"), ("6", "6144Mi")] {
+            driver
+                .validate_sandbox(&sandbox_with_limits(cpu, memory))
+                .unwrap_or_else(|err| panic!("cpu {cpu:?}, memory {memory:?}: {err:?}"));
+        }
+        assert!(create_error(&driver, &sandbox_with_limits("9", "")).contains("1 to 8 vCPUs"));
+        assert!(create_error(&driver, &sandbox_with_limits("", "8193Mi")).contains("to 8192 MiB"));
+    }
+
+    #[test]
+    fn a_larger_limit_sizes_the_vm() {
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.max_vcpus = Some(8);
+        driver.config.max_mem_mib = Some(8192);
+        let machine = driver
+            .config
+            .sandbox_machine(&sandbox_with_limits("6", "6Gi"))
+            .unwrap();
+        assert_eq!((machine.vcpus, machine.mem_mib), (6, 6144));
+    }
+
+    #[test]
+    fn a_maximum_below_the_default_size_is_refused() {
+        let config = VmDriverConfig {
+            vcpus: 4,
+            mem_mib: 4096,
+            ..VmDriverConfig::default()
+        };
+        config.validate_machine_config().expect("no maximums");
+
+        let error = VmDriverConfig {
+            max_vcpus: Some(2),
+            ..config.clone()
+        }
+        .validate_machine_config()
+        .unwrap_err();
+        assert!(error.contains("max_vcpus"), "{error}");
+        let error = VmDriverConfig {
+            max_mem_mib: Some(2048),
+            ..config.clone()
+        }
+        .validate_machine_config()
+        .unwrap_err();
+        assert!(error.contains("max_mem_mib"), "{error}");
+
+        VmDriverConfig {
+            max_vcpus: Some(4),
+            max_mem_mib: Some(4096),
+            ..config
+        }
+        .validate_machine_config()
+        .expect("a maximum equal to the default");
+    }
+
     /// The create-time error for these limits, which must be InvalidArgument.
     fn create_error(driver: &VmDriver, sandbox: &Sandbox) -> String {
         let err = driver
