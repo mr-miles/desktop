@@ -197,6 +197,108 @@ impl VmSandboxDriverConfig {
     }
 }
 
+/// The vCPUs and memory a VM boots with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MachineSize {
+    pub vcpus: u8,
+    pub mem_mib: u32,
+}
+
+/// Smallest memory a sandbox may request with `memory_limit`.
+pub const MIN_MEM_MIB: u32 = 256;
+
+/// A non-negative decimal such as `2`, `0.5` or `.5`, exactly, as
+/// `numerator / denominator` with the denominator a power of ten.
+fn parse_decimal(value: &str) -> Option<(u128, u128)> {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || digits.len() > 30 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let denominator = 10_u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+    Some((digits.parse().ok()?, denominator))
+}
+
+/// A positive Kubernetes CPU quantity (`2`, `1.5`, `1500m`) as a number of
+/// CPUs, `numerator / denominator`.
+fn parse_cpu_quantity(value: &str) -> Option<(u128, u128)> {
+    let (numerator, denominator) = match value.strip_suffix('m') {
+        Some(millicores) if millicores.bytes().all(|b| b.is_ascii_digit()) => {
+            (millicores.parse().ok()?, 1000)
+        }
+        Some(_) => return None,
+        None => parse_decimal(value)?,
+    };
+    (numerator > 0).then_some((numerator, denominator))
+}
+
+/// A Kubernetes memory quantity (`4Gi`, `4096Mi`, `4G`, bytes) in whole MiB,
+/// rounded down.
+fn parse_memory_mib(value: &str) -> Option<u128> {
+    let split = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let (number, suffix) = value.split_at(split);
+    let multiplier: u128 = match suffix {
+        "" => 1,
+        "k" | "K" => 1000,
+        "M" => 1000_u128.pow(2),
+        "G" => 1000_u128.pow(3),
+        "T" => 1000_u128.pow(4),
+        "P" => 1000_u128.pow(5),
+        "Ki" => 1 << 10,
+        "Mi" => 1 << 20,
+        "Gi" => 1 << 30,
+        "Ti" => 1 << 40,
+        "Pi" => 1 << 50,
+        _ => return None,
+    };
+    let (numerator, denominator) = parse_decimal(number)?;
+    Some(numerator.checked_mul(multiplier)? / denominator / (1 << 20))
+}
+
+/// The vCPUs for a `cpu_limit`: `default` when it is empty, otherwise the
+/// limit if it is a whole number of CPUs from 1 to `max`.
+fn vcpus_for_limit(cpu_limit: &str, default: u8, max: u8) -> Result<u8, String> {
+    let limit = cpu_limit.trim();
+    if limit.is_empty() {
+        return Ok(default);
+    }
+    let (numerator, denominator) = parse_cpu_quantity(limit).ok_or_else(|| {
+        format!("invalid cpu_limit '{limit}': expected a number of CPUs, such as 2 or 2000m")
+    })?;
+    if !numerator.is_multiple_of(denominator) {
+        return Err(format!(
+            "cpu_limit {limit} is not a whole number of vCPUs: a VM has whole vCPUs"
+        ));
+    }
+    u8::try_from(numerator / denominator)
+        .ok()
+        .filter(|vcpus| (1..=max).contains(vcpus))
+        .ok_or_else(|| format!("cpu_limit {limit} is outside the allowed range 1 to {max} vCPUs"))
+}
+
+/// The memory, in MiB, for a `memory_limit`: `default` when it is empty,
+/// otherwise the limit, rounded down to whole MiB, if it is from
+/// [`MIN_MEM_MIB`] to `max`.
+fn mem_mib_for_limit(memory_limit: &str, default: u32, max: u32) -> Result<u32, String> {
+    let limit = memory_limit.trim();
+    if limit.is_empty() {
+        return Ok(default);
+    }
+    let mib = parse_memory_mib(limit).ok_or_else(|| {
+        format!("invalid memory_limit '{limit}': expected a quantity such as 4Gi or 4096Mi")
+    })?;
+    u32::try_from(mib)
+        .ok()
+        .filter(|mib| (MIN_MEM_MIB..=max).contains(mib))
+        .ok_or_else(|| {
+            format!(
+                "memory_limit {limit} ({mib} MiB) is outside the allowed range {MIN_MEM_MIB} to {max} MiB"
+            )
+        })
+}
+
 const OPENSHELL_HOST_GATEWAY_ALIAS: &str = "host.openshell.internal";
 const HOST_LOOPBACK_ALIASES: &[&str] = &[
     OPENSHELL_HOST_GATEWAY_ALIAS,
@@ -618,6 +720,43 @@ impl VmDriverConfig {
             return Err("rootfs_tar_max_bytes must be greater than zero when set".to_string());
         }
         Ok(())
+    }
+
+    /// The size of a VM whose sandbox sets no resource limits.
+    pub(crate) fn default_machine(&self, is_gpu: bool) -> MachineSize {
+        if is_gpu {
+            MachineSize {
+                vcpus: self.gpu_vcpus,
+                mem_mib: self.gpu_mem_mib,
+            }
+        } else {
+            MachineSize {
+                vcpus: self.vcpus,
+                mem_mib: self.mem_mib,
+            }
+        }
+    }
+
+    /// The size of this sandbox's VM, from its template's `cpu_limit` and
+    /// `memory_limit` (`sandbox create --cpu` / `--memory`). An unset limit
+    /// takes the default size; a set one may not exceed it.
+    pub(crate) fn sandbox_machine(&self, sandbox: &Sandbox) -> Result<MachineSize, String> {
+        let default = self.default_machine(sandbox_requests_gpu(sandbox));
+        let resources = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+            .and_then(|template| template.resources.as_ref());
+        let (cpu_limit, memory_limit) = resources.map_or(("", ""), |resources| {
+            (
+                resources.cpu_limit.as_str(),
+                resources.memory_limit.as_str(),
+            )
+        });
+        Ok(MachineSize {
+            vcpus: vcpus_for_limit(cpu_limit, default.vcpus, default.vcpus)?,
+            mem_mib: mem_mib_for_limit(memory_limit, default.mem_mib, default.mem_mib)?,
+        })
     }
 
     pub fn validate_sandbox_identity(&self) -> Result<(), String> {
@@ -1645,6 +1784,9 @@ impl VmDriver {
             sandbox,
         )?;
         validate_vm_sandbox(sandbox, self.config.gpu_enabled)?;
+        self.config
+            .sandbox_machine(sandbox)
+            .map_err(Status::invalid_argument)?;
         let driver_config =
             VmSandboxDriverConfig::from_sandbox(sandbox).map_err(Status::invalid_argument)?;
         validate_vm_driver_mounts(
@@ -1872,6 +2014,12 @@ impl VmDriver {
                 .map_or(&[], |spec| spec.launch_authentication.as_slice()),
         )?;
         let is_gpu = sandbox_requests_gpu(&sandbox);
+        // Checked again at every launch: the driver's sizing configuration may
+        // have changed since the sandbox was created.
+        let machine = self
+            .config
+            .sandbox_machine(&sandbox)
+            .map_err(Status::failed_precondition)?;
         let driver_config =
             VmSandboxDriverConfig::from_sandbox(&sandbox).map_err(Status::invalid_argument)?;
         // Check host sources before the costly image and overlay preparation.
@@ -1998,7 +2146,7 @@ impl VmDriver {
             is_gpu || matches!(std::env::var("OPENSHELL_VM_BACKEND").as_deref(), Ok("qemu"));
 
         let mut plan =
-            match self.build_vm_launch_plan(&sandbox.id, needs_qemu, is_gpu, gpu_bdf.clone()) {
+            match self.build_vm_launch_plan(&sandbox.id, needs_qemu, gpu_bdf.clone(), machine) {
                 Ok(plan) => plan,
                 Err(err) => {
                     self.release_gpu(&sandbox.id);
@@ -3094,15 +3242,13 @@ impl VmDriver {
     fn configure_qemu_launch_plan(
         &self,
         _sandbox_id: &str,
-        is_gpu: bool,
+        _is_gpu: bool,
         gpu_bdf: Option<String>,
         plan: &mut LaunchPlan,
     ) -> Result<(), Status> {
+        // The plan already carries the sandbox's size (`sandbox_machine`),
+        // which is the GPU default size for a GPU sandbox without limits.
         plan.backend = VmBackend::Qemu;
-        if is_gpu {
-            plan.vcpus = self.config.gpu_vcpus;
-            plan.mem_mib = self.config.gpu_mem_mib;
-        }
         if plan.gpu_bdf.is_none() {
             plan.gpu_bdf = gpu_bdf;
         }
@@ -3195,14 +3341,14 @@ impl VmDriver {
         &self,
         _sandbox_id: &str,
         needs_qemu: bool,
-        is_gpu: bool,
         gpu_bdf: Option<String>,
+        machine: MachineSize,
     ) -> Result<LaunchPlan, Status> {
         if !needs_qemu {
             return Ok(LaunchPlan {
                 backend: VmBackend::Libkrun,
-                vcpus: self.config.vcpus,
-                mem_mib: self.config.mem_mib,
+                vcpus: machine.vcpus,
+                mem_mib: machine.mem_mib,
                 required_backends: Vec::new(),
                 required_backend_features: Vec::new(),
                 kernel_profile: None,
@@ -3215,16 +3361,10 @@ impl VmDriver {
         }
 
         let vsock_cid = allocate_vsock_cid();
-        let (vcpus, mem_mib) = if is_gpu {
-            (self.config.gpu_vcpus, self.config.gpu_mem_mib)
-        } else {
-            (self.config.vcpus, self.config.mem_mib)
-        };
-
         Ok(LaunchPlan {
             backend: VmBackend::Qemu,
-            vcpus,
-            mem_mib,
+            vcpus: machine.vcpus,
+            mem_mib: machine.mem_mib,
             required_backends: Vec::new(),
             required_backend_features: Vec::new(),
             kernel_profile: None,
@@ -9660,7 +9800,12 @@ mod tests {
             ..Default::default()
         };
         let mut plan = driver
-            .build_vm_launch_plan(&sandbox.id, false, false, None)
+            .build_vm_launch_plan(
+                &sandbox.id,
+                false,
+                None,
+                driver.config.default_machine(false),
+            )
             .unwrap();
         let provisioning = tracing::info_span!("vm.provision");
 
@@ -10156,7 +10301,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_vm_sandbox_accepts_template_resources_as_noop() {
+    fn validate_vm_sandbox_accepts_template_resources() {
         use openshell_core::proto::compute::v1::DriverResourceRequirements;
 
         let sandbox = Sandbox {
@@ -10175,7 +10320,7 @@ mod tests {
             ..Default::default()
         };
         validate_vm_sandbox(&sandbox, false)
-            .expect("template.resources should be accepted and ignored");
+            .expect("template.resources should be accepted; VmDriver::validate_sandbox sizes them");
     }
 
     #[test]
@@ -14275,7 +14420,12 @@ while :; do sleep 0.05; done"#,
         let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
 
         let plan = driver
-            .build_vm_launch_plan("sandbox-x", false, false, None)
+            .build_vm_launch_plan(
+                "sandbox-x",
+                false,
+                None,
+                driver.config.default_machine(false),
+            )
             .expect("plan should build");
 
         assert_eq!(plan.backend, VmBackend::Libkrun);
@@ -14297,7 +14447,12 @@ while :; do sleep 0.05; done"#,
         let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
 
         let plan = driver
-            .build_vm_launch_plan("sandbox-gpu", true, true, Some("0000:01:00.0".to_string()))
+            .build_vm_launch_plan(
+                "sandbox-gpu",
+                true,
+                Some("0000:01:00.0".to_string()),
+                driver.config.default_machine(true),
+            )
             .expect("gpu plan should build");
 
         assert_eq!(plan.backend, VmBackend::Qemu);
@@ -14470,7 +14625,12 @@ while :; do sleep 0.05; done"#,
         let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
         let bdf = Some("0000:01:00.0".to_string());
         let mut plan = driver
-            .build_vm_launch_plan("sandbox-gpu", true, true, bdf.clone())
+            .build_vm_launch_plan(
+                "sandbox-gpu",
+                true,
+                bdf.clone(),
+                driver.config.default_machine(true),
+            )
             .expect("gpu plan should build");
         // A GPU sandbox that asked for less than the GPU default size.
         plan.vcpus = 4;
@@ -14518,7 +14678,12 @@ while :; do sleep 0.05; done"#,
     fn backend_feature_requirements_select_qemu_launch_plan() {
         let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
         let mut plan = driver
-            .build_vm_launch_plan("sandbox-vfio", false, false, None)
+            .build_vm_launch_plan(
+                "sandbox-vfio",
+                false,
+                None,
+                driver.config.default_machine(false),
+            )
             .expect("base plan should build");
         plan.require_backend_feature(BackendFeature::PciPassthrough);
 
@@ -14534,7 +14699,12 @@ while :; do sleep 0.05; done"#,
     fn explicit_backend_requirement_selects_qemu_launch_plan() {
         let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
         let mut plan = driver
-            .build_vm_launch_plan("sandbox-qemu", false, false, None)
+            .build_vm_launch_plan(
+                "sandbox-qemu",
+                false,
+                None,
+                driver.config.default_machine(false),
+            )
             .expect("base plan should build");
         plan.require_backend(VmBackend::Qemu);
 
@@ -14550,7 +14720,12 @@ while :; do sleep 0.05; done"#,
     fn guest_init_dropin_feature_does_not_force_qemu() {
         let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
         let mut plan = driver
-            .build_vm_launch_plan("sandbox-init", false, false, None)
+            .build_vm_launch_plan(
+                "sandbox-init",
+                false,
+                None,
+                driver.config.default_machine(false),
+            )
             .expect("base plan should build");
         plan.require_backend_feature(BackendFeature::GuestInitDropins);
 
@@ -14883,7 +15058,12 @@ while :; do sleep 0.05; done"#,
     fn qemu_launch_plan_uses_vsock_only_with_host_proxy() {
         let driver = test_driver_with_proxy("http://127.0.0.1:8080");
         let mut plan = driver
-            .build_vm_launch_plan("sandbox-proxy-vsock", true, true, None)
+            .build_vm_launch_plan(
+                "sandbox-proxy-vsock",
+                true,
+                None,
+                driver.config.default_machine(true),
+            )
             .expect("gpu plan should build");
         driver
             .resolve_launch_plan_backend("sandbox-proxy-vsock", true, None, &mut plan)
