@@ -14902,6 +14902,236 @@ while :; do sleep 0.05; done"#,
         driver
     }
 
+    fn spawn_running_child() -> Child {
+        Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    /// A sandbox whose VM and host supervisor are both running.
+    async fn insert_running_record(
+        driver: &VmDriver,
+        sandbox_id: &str,
+        state_dir: PathBuf,
+    ) -> Arc<Mutex<VmProcess>> {
+        let process = Arc::new(Mutex::new(VmProcess {
+            child: spawn_running_child(),
+            supervision: crate::shared::SandboxSupervision::Dedicated {
+                child: spawn_running_child(),
+                liveness: None,
+            },
+            deleting: false,
+        }));
+        let sandbox = Sandbox {
+            id: sandbox_id.to_string(),
+            name: sandbox_id.to_string(),
+            ..Default::default()
+        };
+        driver.registry.lock().await.insert(
+            sandbox_id.to_string(),
+            SandboxRecord {
+                snapshot: sandbox_snapshot(&sandbox, provisioning_condition(), false),
+                state_dir,
+                process: Some(process.clone()),
+                provisioning_task: None,
+                preparation: None,
+                gpu_bdf: None,
+                deleting: false,
+            },
+        );
+        process
+    }
+
+    fn condition_reasons(driver_record: &SandboxRecord) -> Vec<String> {
+        driver_record
+            .snapshot
+            .status
+            .as_ref()
+            .map(|status| {
+                status
+                    .conditions
+                    .iter()
+                    .map(|condition| condition.reason.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The core of the graceful shutdown: running VMs are stopped while their
+    /// exit monitor is running, yet neither the stop marker nor the
+    /// main-process exit marker is written, so the next driver start restores
+    /// them instead of reporting `ProcessExited`.
+    #[tokio::test]
+    async fn shutdown_stops_running_vms_without_marking_them_stopped_or_failed() {
+        let running_dir = tempfile::tempdir().unwrap();
+        let stopped_dir = tempfile::tempdir().unwrap();
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        let mut events = driver.events.subscribe();
+        let process =
+            insert_running_record(&driver, "sb-running", running_dir.path().to_path_buf()).await;
+        driver.registry.lock().await.insert(
+            "sb-stopped".to_string(),
+            SandboxRecord {
+                snapshot: sandbox_snapshot(
+                    &Sandbox {
+                        id: "sb-stopped".to_string(),
+                        ..Default::default()
+                    },
+                    stopped_condition(),
+                    false,
+                ),
+                state_dir: stopped_dir.path().to_path_buf(),
+                process: None,
+                provisioning_task: None,
+                preparation: None,
+                gpu_bdf: None,
+                deleting: false,
+            },
+        );
+        let monitor = tokio::spawn({
+            let driver = driver.clone();
+            async move { driver.monitor_sandbox("sb-running".to_string()).await }
+        });
+        // Let the monitor poll the live processes at least once.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        tokio::time::timeout(Duration::from_secs(20), driver.shutdown())
+            .await
+            .expect("shutdown finishes within the stop grace");
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .expect("the exit monitor leaves once the VM is stopped")
+            .unwrap();
+
+        {
+            let mut process = process.lock().await;
+            assert!(process.deleting);
+            let crate::shared::SandboxSupervision::Dedicated { child, .. } =
+                &mut process.supervision
+            else {
+                panic!("the test sandbox has its own supervisor");
+            };
+            assert!(child.try_wait().unwrap().is_some());
+            assert!(process.child.try_wait().unwrap().is_some());
+        }
+        for marker in [SANDBOX_STOPPED_FILE, MAIN_PROCESS_EXITED_FILE] {
+            assert!(
+                !running_dir.path().join(marker).exists(),
+                "{marker} would stop the sandbox from being relaunched"
+            );
+        }
+        {
+            let registry = driver.registry.lock().await;
+            let running = &registry["sb-running"];
+            assert!(running.process.is_none());
+            assert_eq!(condition_reasons(running), ["Starting"]);
+            assert!(
+                running.snapshot.status.as_ref().unwrap().conditions[0]
+                    .message
+                    .contains("shutting down")
+            );
+            // A sandbox that was already stopped keeps its state.
+            assert_eq!(
+                condition_reasons(&registry["sb-stopped"]),
+                ["ComputeStopped"]
+            );
+        }
+        let mut reasons = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event.payload {
+                Some(watch_sandboxes_event::Payload::Sandbox(sandbox)) => {
+                    let sandbox = sandbox.sandbox.unwrap();
+                    for condition in sandbox.status.unwrap().conditions {
+                        reasons.push(format!("{}:{}", sandbox.id, condition.reason));
+                    }
+                }
+                Some(watch_sandboxes_event::Payload::PlatformEvent(platform)) => {
+                    reasons.push(format!(
+                        "{}:{}",
+                        platform.sandbox_id,
+                        platform.event.unwrap().reason
+                    ));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            reasons,
+            ["sb-running:Starting", "sb-running:DriverStopping"],
+            "one transient snapshot (the gateway shows it as Provisioning, not Error), one platform event, and no ProcessExited"
+        );
+        assert_eq!(driver.shutdown_phase(), ShutdownPhase::Stopped);
+        // A second shutdown (a second signal) is a no-op.
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_refuses_new_launches() {
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.shutdown().await;
+
+        let create = driver
+            .create_sandbox(&Sandbox {
+                id: "sb-new".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("create is refused during shutdown");
+        assert_eq!(create.code(), Code::Unavailable);
+        let start = driver
+            .start_sandbox("sb-new", "sb-new", "", Vec::new())
+            .await
+            .expect_err("start is refused during shutdown");
+        assert_eq!(start.code(), Code::Unavailable);
+        assert!(driver.registry.lock().await.is_empty());
+    }
+
+    /// The gateway keeps its watch open, and the RPC server waits for open
+    /// streams before it exits: the stream has to end once the VMs are down,
+    /// after delivering the shutdown snapshots.
+    #[tokio::test]
+    async fn shutdown_ends_watch_streams_after_the_stopping_snapshots() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        insert_running_record(&driver, "sb-watched", state_dir.path().to_path_buf()).await;
+        let mut stream = <VmDriver as ComputeDriver>::watch_sandboxes(
+            &driver,
+            Request::new(WatchSandboxesRequest {}),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        driver.shutdown().await;
+
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                events.push(event.unwrap());
+            }
+            events
+        })
+        .await
+        .expect("the watch stream ends after shutdown");
+        let last_condition = events
+            .iter()
+            .rev()
+            .filter_map(|event| match &event.payload {
+                Some(watch_sandboxes_event::Payload::Sandbox(sandbox)) => sandbox.sandbox.clone(),
+                _ => None,
+            })
+            .filter_map(|sandbox| sandbox.status)
+            .find_map(|status| status.conditions.into_iter().next())
+            .expect("snapshots before the end of the stream");
+        assert_eq!(last_condition.reason, "Starting");
+        assert!(last_condition.message.contains("shutting down"));
+    }
+
     #[tokio::test]
     async fn stop_targets_the_requested_id_when_two_workspaces_share_a_name() {
         let temp = tempfile::tempdir().unwrap();
