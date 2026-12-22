@@ -296,6 +296,28 @@ struct Args {
 
     #[arg(long, hide = true)]
     vm_mount: Vec<String>,
+
+    /// Largest overlay disk a sandbox may request with
+    /// `driver_config.overlay_disk_mib`.
+    #[arg(
+        long,
+        env = "OPENSHELL_VM_MAX_OVERLAY_DISK_MIB",
+        default_value_t = openshell_driver_vm::sandbox_storage::DEFAULT_MAX_OVERLAY_DISK_MIB
+    )]
+    max_overlay_disk_mib: u64,
+
+    /// Host directory that `driver_config.files` sources are read from. Unset,
+    /// sandboxes cannot request files.
+    #[arg(long, env = "OPENSHELL_VM_FILES_ROOT")]
+    files_root: Option<PathBuf>,
+
+    /// Total bytes of files one sandbox may provision.
+    #[arg(
+        long,
+        env = "OPENSHELL_VM_FILES_MAX_BYTES",
+        default_value_t = openshell_driver_vm::sandbox_storage::DEFAULT_MAX_FILES_BYTES
+    )]
+    files_max_bytes: u64,
 }
 
 #[tokio::main]
@@ -377,6 +399,11 @@ async fn main() -> Result<()> {
         vcpus: args.vcpus,
         mem_mib: args.mem_mib,
         overlay_disk_mib: args.overlay_disk_mib,
+        sandbox_storage: openshell_driver_vm::sandbox_storage::SandboxStorageConfig {
+            max_overlay_disk_mib: args.max_overlay_disk_mib,
+            files_root: args.files_root.clone(),
+            max_files_bytes: args.files_max_bytes,
+        },
         guest_tls_ca: args.guest_tls_ca.clone(),
         guest_tls_cert: args.guest_tls_cert.clone(),
         guest_tls_key: args.guest_tls_key.clone(),

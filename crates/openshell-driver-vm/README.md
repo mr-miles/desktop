@@ -283,3 +283,27 @@ openshell-driver-vm preflight                                                   
 ```
 
 `settings_from_table` in `src/settings.rs` is the only place the table is parsed and validated. `serve` exits 78 on an invalid table. A setting the table leaves unset still falls back to the driver's environment variable (for example `OPENSHELL_VM_UPSTREAM_PROXY`), as it did when the gateway passed flags. The sandbox runtime path has no environment override. A `false` or an empty list in the table counts as unset for `enable_bind_mounts`, `provider_spiffe_allow_guest_tcp` and `nat64_prefixes`, so the environment can still enable them; an environment `false` for the two proxy acknowledgements means unset. The table rejects `guest_tls_ca`, `gateway_port` and the admission keys, which the gateway supplies in `Configure`. The driver binds its socket and answers `GetLaunchInfo` at once, but `ComputeDriver` calls return `UNAVAILABLE` and no VM state is created until `Configure` succeeds. `preflight` validates the table and exits.
+
+## Per-sandbox storage
+
+A sandbox can carry two storage requests in its `driver_config`:
+
+- `overlay_disk_mib`: the size of its writable overlay disk, from 256 MiB up to `--max-overlay-disk-mib`
+  (`OPENSHELL_VM_MAX_OVERLAY_DISK_MIB`, default 65536). It sizes a new overlay only. The disk is a sparse file, so the
+  host spends only what the guest writes. Without it the sandbox gets the driver-wide `overlay_disk_mib`.
+- `files`: files and directories copied from the host into the guest, each with a `source`, a `target`, and optionally
+  `mode`, `owner` (`sandbox` or `root`) and `refresh`. Every `source` is a path relative to `--files-root`
+  (`OPENSHELL_VM_FILES_ROOT`), so a request can only name content the operator put there, and without a files root a
+  request for files is refused. `target` is an absolute guest path outside the paths the guest owns (`/proc`, `/sys`,
+  `/dev`, `/run`, `/tmp`, `/opt/openshell`, `/overlay` and the driver's own state). `--files-max-bytes`
+  (`OPENSHELL_VM_FILES_MAX_BYTES`, default 256 MiB) bounds what one sandbox may provision.
+
+Both are validated when the sandbox is created, so a request naming a missing file or one outside the files root fails
+there and not during provisioning.
+
+Files reach the guest in two steps, without a new device. Before the VM boots, the driver writes the selected files into
+a private staging directory in the overlay's upper layer. A guest init drop-in, which runs as root before the supervisor
+starts, creates any missing parent directories of each target, copies the staged content into place with the requested
+owner and mode, and removes the staging directory. Entries are provisioned on the sandbox's first launch; an entry with
+`refresh: true` is copied again on every start. If a previous launch staged files the guest never copied, every entry is
+staged again. The launched mode does not take the operator settings.

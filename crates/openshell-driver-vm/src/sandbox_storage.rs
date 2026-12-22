@@ -3,7 +3,733 @@
 
 //! Per-sandbox storage requests carried in a sandbox's `driver_config`.
 //!
-//! Not implemented yet; see the tests.
+//! A sandbox can ask for:
+//!
+//! - `overlay_disk_mib`: the size of its writable overlay disk, between
+//!   [`MIN_OVERLAY_DISK_MIB`] and the operator's `max_overlay_disk_mib`.
+//! - `files`: files and directories copied from the host into the guest.
+//!   Every `source` is a relative path inside the operator's `files_root`, so
+//!   a request can only name content the operator put there. `target` is an
+//!   absolute guest path.
+//!
+//! Files reach the guest in two steps, without a new device:
+//!
+//! 1. Before the VM boots, the driver writes the selected files into a private
+//!    staging directory in the overlay's upper layer
+//!    (`/.openshell-provision/<generation>`), the same way it injects other
+//!    guest configuration.
+//! 2. A guest init drop-in, which runs as root before the supervisor starts,
+//!    creates any missing parent directories of each target, copies the
+//!    staged content into place with the requested owner and mode, and
+//!    removes the staging directory.
+//!
+//! Entries are provisioned on the sandbox's first launch. An entry with
+//! `refresh: true` is copied again on every start. If a previous launch
+//! staged files that the guest never copied (the VM failed before its init
+//! ran), every entry is staged again.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde::Deserialize as _;
+
+use crate::lifecycle::GuestInitDropin;
+use crate::rootfs::{ext4_image_has_directory, write_rootfs_image_tree};
+
+/// Default for the largest overlay disk a sandbox may request (64 GiB). The
+/// disk is a sparse file, so the host only spends what the guest writes.
+pub const DEFAULT_MAX_OVERLAY_DISK_MIB: u64 = 65_536;
+/// Smallest overlay disk a sandbox may request.
+pub const MIN_OVERLAY_DISK_MIB: u64 = 256;
+/// Default for the total bytes one sandbox may provision (256 MiB).
+pub const DEFAULT_MAX_FILES_BYTES: u64 = 256 * 1024 * 1024;
+/// Most `files` entries one sandbox may request.
+pub const MAX_FILE_ENTRIES: usize = 64;
+/// Most files and directories one request may expand to.
+const MAX_TREE_ENTRIES: usize = 4096;
+
+/// Guest directory the driver stages provisioned files in.
+pub(crate) const FILES_STAGE_DIR: &str = "/.openshell-provision";
+/// Name of the guest init drop-in that copies staged files into place.
+pub(crate) const FILES_DROPIN_NAME: &str = "90-openshell-provision-files";
+
+/// Guest paths a target may not be, or be inside: kernel filesystems, the
+/// guest init's own files, and driver-owned state.
+const RESERVED_TARGETS: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/tmp",
+    "/opt/openshell",
+    "/.openshell",
+    "/.openshell-bootstrap",
+    FILES_STAGE_DIR,
+    "/overlay",
+];
+
+/// Operator limits for per-sandbox storage requests.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SandboxStorageConfig {
+    /// Largest `overlay_disk_mib` a sandbox may request.
+    pub max_overlay_disk_mib: u64,
+    /// Host directory every `files[].source` is resolved in. Unset, requests
+    /// with `files` are rejected.
+    pub files_root: Option<PathBuf>,
+    /// Total bytes one sandbox may provision.
+    pub max_files_bytes: u64,
+}
+
+impl Default for SandboxStorageConfig {
+    fn default() -> Self {
+        Self {
+            max_overlay_disk_mib: DEFAULT_MAX_OVERLAY_DISK_MIB,
+            files_root: None,
+            max_files_bytes: DEFAULT_MAX_FILES_BYTES,
+        }
+    }
+}
+
+impl SandboxStorageConfig {
+    /// Validate operator settings against the driver's default overlay size.
+    pub fn validate(&self, default_overlay_disk_mib: u64) -> Result<(), String> {
+        if self.max_overlay_disk_mib < default_overlay_disk_mib {
+            return Err(format!(
+                "max overlay disk size {} MiB is smaller than the default overlay disk size {default_overlay_disk_mib} MiB",
+                self.max_overlay_disk_mib
+            ));
+        }
+        if let Some(root) = &self.files_root
+            && !root.is_absolute()
+        {
+            return Err(format!(
+                "files root '{}' must be an absolute path",
+                root.display()
+            ));
+        }
+        if self.max_files_bytes == 0 {
+            return Err("max files bytes must be greater than zero".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Who owns a provisioned file in the guest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FileOwner {
+    /// The sandbox account the workload runs as.
+    #[default]
+    Sandbox,
+    /// `root:root`.
+    Root,
+}
+
+/// One `driver_config.files` entry.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileRequest {
+    /// Path relative to the operator's files root: a file or a directory.
+    pub source: String,
+    /// Absolute guest path. A directory source is merged into it.
+    pub target: String,
+    /// Octal permission bits for a file source, such as `"0644"`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub owner: FileOwner,
+    /// Copy again on every start, not only on the first launch.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Accept `overlay_disk_mib` as a whole number of MiB.
+pub(crate) fn deserialize_optional_mib<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    optional_whole_mib(deserializer, "overlay_disk_mib")
+}
+
+/// A whole, non-negative number of MiB in `field`. `driver_config` arrives as
+/// a protobuf `Struct`, whose numbers are all `f64`.
+// The f64 is checked to be a whole number in the exactly representable range
+// before it is converted.
+#[allow(
+    clippy::float_cmp,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn optional_whole_mib<'de, D>(deserializer: D, field: &str) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(number)) => {
+            if let Some(value) = number.as_u64() {
+                return Ok(Some(value));
+            }
+            match number.as_f64() {
+                // 2^53: every integer up to it is exact in an f64.
+                Some(value)
+                    if value.fract() == 0.0 && (0.0..=9_007_199_254_740_992.0).contains(&value) =>
+                {
+                    Ok(Some(value as u64))
+                }
+                _ => Err(D::Error::custom(format!(
+                    "{field} must be a whole, non-negative number of MiB"
+                ))),
+            }
+        }
+        Some(_) => Err(D::Error::custom(format!("{field} must be a number"))),
+    }
+}
+
+/// Check a requested overlay size against the operator's limits.
+pub(crate) fn validate_overlay_disk_mib(
+    requested: Option<u64>,
+    config: &SandboxStorageConfig,
+) -> Result<(), String> {
+    let Some(mib) = requested else {
+        return Ok(());
+    };
+    if mib < MIN_OVERLAY_DISK_MIB || mib > config.max_overlay_disk_mib {
+        return Err(format!(
+            "overlay_disk_mib {mib} is outside the allowed range {MIN_OVERLAY_DISK_MIB} to {} MiB",
+            config.max_overlay_disk_mib
+        ));
+    }
+    Ok(())
+}
+
+/// Check `files` entries without touching the host filesystem.
+pub(crate) fn validate_file_requests(
+    files: &[FileRequest],
+    config: &SandboxStorageConfig,
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    if config.files_root.is_none() {
+        return Err(
+            "driver_config.files needs a host files root; the operator sets OPENSHELL_VM_FILES_ROOT"
+                .to_string(),
+        );
+    }
+    if files.len() > MAX_FILE_ENTRIES {
+        return Err(format!(
+            "driver_config.files has {} entries; at most {MAX_FILE_ENTRIES} are allowed",
+            files.len()
+        ));
+    }
+    let mut targets = HashSet::new();
+    for (index, request) in files.iter().enumerate() {
+        validate_source(&request.source)
+            .map_err(|error| format!("files[{index}].source: {error}"))?;
+        let target = normalize_target(&request.target)
+            .map_err(|error| format!("files[{index}].target: {error}"))?;
+        if !targets.insert(target.clone()) {
+            return Err(format!("files[{index}].target '{target}' is listed twice"));
+        }
+        if let Some(mode) = &request.mode {
+            parse_mode(mode).map_err(|error| format!("files[{index}].mode: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn has_unsafe_chars(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn validate_source(source: &str) -> Result<(), String> {
+    if source.is_empty() || has_unsafe_chars(source) {
+        return Err("must be a non-empty path without control characters".to_string());
+    }
+    let path = Path::new(source);
+    let mut normal = 0;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => normal += 1,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "'{source}' must be a relative path inside the files root, without '..'"
+                ));
+            }
+        }
+    }
+    if normal == 0 {
+        return Err(format!(
+            "'{source}' does not name anything inside the files root"
+        ));
+    }
+    Ok(())
+}
+
+/// Normalize an absolute guest path (collapse `//` and trailing `/`) and
+/// reject `/`, `.`/`..` components and reserved guest paths.
+pub(crate) fn normalize_target(target: &str) -> Result<String, String> {
+    if !target.starts_with('/') || has_unsafe_chars(target) {
+        return Err(format!(
+            "'{target}' must be an absolute guest path without control characters"
+        ));
+    }
+    let mut normalized = String::new();
+    for part in target.split('/').filter(|part| !part.is_empty()) {
+        if part == "." || part == ".." {
+            return Err(format!(
+                "'{target}' must not contain '.' or '..' components"
+            ));
+        }
+        normalized.push('/');
+        normalized.push_str(part);
+    }
+    if normalized.is_empty() {
+        return Err("the guest root '/' cannot be a target".to_string());
+    }
+    if let Some(reserved) = RESERVED_TARGETS
+        .iter()
+        .find(|reserved| path_is_within(&normalized, reserved))
+    {
+        return Err(format!(
+            "'{normalized}' is inside reserved guest path '{reserved}'"
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Whether `path` is `base` or inside it. Both are normalized absolute paths.
+fn path_is_within(path: &str, base: &str) -> bool {
+    path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Parse octal permission bits. Set-user-ID and set-group-ID bits are refused:
+/// a root-owned set-user-ID file would hand the workload root.
+pub(crate) fn parse_mode(mode: &str) -> Result<u32, String> {
+    let digits = mode.strip_prefix("0o").unwrap_or(mode);
+    if digits.is_empty() || digits.len() > 4 {
+        return Err(format!(
+            "'{mode}' must be 1 to 4 octal digits, such as \"0644\""
+        ));
+    }
+    let value = u32::from_str_radix(digits, 8)
+        .map_err(|_| format!("'{mode}' must be octal digits, such as \"0644\""))?;
+    if value & 0o6000 != 0 {
+        return Err(format!("'{mode}' sets set-user-ID or set-group-ID bits"));
+    }
+    Ok(value)
+}
+
+/// Whether a source is a single file or a directory tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    File,
+    Directory,
+}
+
+/// One file or directory inside a directory source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeEntry {
+    /// `/`-separated path relative to the source directory.
+    pub relative: String,
+    /// Host file to copy; `None` for a directory.
+    pub host_file: Option<PathBuf>,
+    /// Guest permission bits: the host's, without set-ID bits.
+    pub mode: u32,
+}
+
+/// A request resolved against the host files root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedFile {
+    pub target: String,
+    pub kind: FileKind,
+    pub host_path: PathBuf,
+    pub tree: Vec<TreeEntry>,
+    pub owner: FileOwner,
+    /// Guest permission bits of the target: the requested mode for a file,
+    /// otherwise the host's without set-ID bits.
+    pub mode: u32,
+    pub refresh: bool,
+}
+
+/// Host permission bits that are carried into the guest.
+fn guest_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o1777
+}
+
+/// Resolve every request inside the files root and enforce the size limits.
+/// Symbolic links are refused, both as sources and inside source
+/// directories, so nothing outside the root can be reached.
+pub(crate) fn resolve_files(
+    files: &[FileRequest],
+    config: &SandboxStorageConfig,
+) -> Result<Vec<ResolvedFile>, String> {
+    validate_file_requests(files, config)?;
+    let Some(root) = config.files_root.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let root = fs::canonicalize(root)
+        .map_err(|error| format!("files root '{}': {error}", root.display()))?;
+    let mut total_bytes = 0_u64;
+    let mut tree_entries = 0_usize;
+    let mut resolved = Vec::with_capacity(files.len());
+    for (index, request) in files.iter().enumerate() {
+        let target = normalize_target(&request.target)?;
+        let candidate = root.join(&request.source);
+        let link = fs::symlink_metadata(&candidate)
+            .map_err(|error| format!("files[{index}].source '{}': {error}", request.source))?;
+        if link.file_type().is_symlink() {
+            return Err(format!(
+                "files[{index}].source '{}' is a symbolic link; links are not provisioned",
+                request.source
+            ));
+        }
+        let host_path = fs::canonicalize(&candidate)
+            .map_err(|error| format!("files[{index}].source '{}': {error}", request.source))?;
+        if !host_path.starts_with(&root) {
+            return Err(format!(
+                "files[{index}].source '{}' resolves outside the files root",
+                request.source
+            ));
+        }
+        let requested_mode = request.mode.as_deref().map(parse_mode).transpose()?;
+        let mut tree = Vec::new();
+        let kind = if link.is_file() {
+            total_bytes = total_bytes.saturating_add(link.len());
+            FileKind::File
+        } else if link.is_dir() {
+            if request.mode.is_some() {
+                return Err(format!(
+                    "files[{index}].mode applies only to a file source; '{}' is a directory",
+                    request.source
+                ));
+            }
+            if let Some(reserved) = RESERVED_TARGETS
+                .iter()
+                .find(|reserved| path_is_within(reserved, &target))
+            {
+                return Err(format!(
+                    "files[{index}].target '{target}' would merge a directory over reserved guest path '{reserved}'"
+                ));
+            }
+            walk_source_dir(
+                &host_path,
+                "",
+                &mut tree,
+                &mut total_bytes,
+                &mut tree_entries,
+            )
+            .map_err(|error| format!("files[{index}].source '{}': {error}", request.source))?;
+            FileKind::Directory
+        } else {
+            return Err(format!(
+                "files[{index}].source '{}' is not a regular file or directory",
+                request.source
+            ));
+        };
+        if total_bytes > config.max_files_bytes {
+            return Err(format!(
+                "driver_config.files totals more than the {} byte limit",
+                config.max_files_bytes
+            ));
+        }
+        resolved.push(ResolvedFile {
+            target,
+            kind,
+            host_path,
+            tree,
+            owner: request.owner,
+            mode: requested_mode.unwrap_or_else(|| guest_mode(&link)),
+            refresh: request.refresh,
+        });
+    }
+    Ok(resolved)
+}
+
+fn walk_source_dir(
+    dir: &Path,
+    relative: &str,
+    tree: &mut Vec<TreeEntry>,
+    total_bytes: &mut u64,
+    tree_entries: &mut usize,
+) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|error| format!("read {}: {error}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("read {}: {error}", dir.display()))?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .filter(|name| !has_unsafe_chars(name))
+            .ok_or_else(|| {
+                format!(
+                    "{} has a name that is not plain UTF-8",
+                    entry.path().display()
+                )
+            })?;
+        let child = if relative.is_empty() {
+            name.to_string()
+        } else {
+            format!("{relative}/{name}")
+        };
+        *tree_entries += 1;
+        if *tree_entries > MAX_TREE_ENTRIES {
+            return Err(format!(
+                "more than {MAX_TREE_ENTRIES} files and directories"
+            ));
+        }
+        // `DirEntry::metadata` does not follow symbolic links.
+        let metadata = entry
+            .metadata()
+            .map_err(|error| format!("stat {}: {error}", entry.path().display()))?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(format!(
+                "'{child}' is a symbolic link; links are not provisioned"
+            ));
+        }
+        if file_type.is_dir() {
+            tree.push(TreeEntry {
+                relative: child.clone(),
+                host_file: None,
+                mode: guest_mode(&metadata),
+            });
+            walk_source_dir(&entry.path(), &child, tree, total_bytes, tree_entries)?;
+        } else if file_type.is_file() {
+            *total_bytes = total_bytes.saturating_add(metadata.len());
+            tree.push(TreeEntry {
+                relative: child,
+                host_file: Some(entry.path()),
+                mode: guest_mode(&metadata),
+            });
+        } else {
+            return Err(format!("'{child}' is not a regular file or directory"));
+        }
+    }
+    Ok(())
+}
+
+/// Entries to copy on this launch.
+pub(crate) fn due_files(
+    resolved: &[ResolvedFile],
+    first_launch: bool,
+    previous_stage_pending: bool,
+) -> Vec<&ResolvedFile> {
+    resolved
+        .iter()
+        .filter(|file| first_launch || previous_stage_pending || file.refresh)
+        .collect()
+}
+
+/// Staging layout under the generation directory: entry `i` is staged as
+/// `<i>`, a file or a directory holding the source tree.
+pub(crate) fn staging_entries(due: &[&ResolvedFile]) -> Vec<(String, Option<PathBuf>)> {
+    let mut entries = Vec::new();
+    for (index, file) in due.iter().enumerate() {
+        match file.kind {
+            FileKind::File => entries.push((index.to_string(), Some(file.host_path.clone()))),
+            FileKind::Directory => {
+                entries.push((index.to_string(), None));
+                entries.extend(file.tree.iter().map(|entry| {
+                    (
+                        format!("{index}/{}", entry.relative),
+                        entry.host_file.clone(),
+                    )
+                }));
+            }
+        }
+    }
+    entries
+}
+
+/// Quote `value` as one POSIX shell word.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// The guest init drop-in that copies the staged entries into place.
+///
+/// Every file and directory is handled by its own command, so ownership and
+/// permissions are set exactly: missing directories (including the target's
+/// parents) are created owned by the entry's owner, directories that already
+/// exist keep their owner and mode, and every copied file is chowned and
+/// chmodded after the copy.
+pub(crate) fn render_dropin(generation: &str, due: &[&ResolvedFile], uid: u32, gid: u32) -> String {
+    let mut script = String::from(DROPIN_PRELUDE);
+    writeln!(script, "stage=\"$stage_root/\"{}", shell_quote(generation))
+        .expect("writing to String cannot fail");
+    for (index, file) in due.iter().enumerate() {
+        let owner = match file.owner {
+            FileOwner::Sandbox => format!("{uid}:{gid}"),
+            FileOwner::Root => "0:0".to_string(),
+        };
+        let target = shell_quote(&file.target);
+        writeln!(script, "make_parents {target} {owner}").expect("writing to String cannot fail");
+        match file.kind {
+            FileKind::File => {
+                write_provision_file(
+                    &mut script,
+                    &index.to_string(),
+                    &file.target,
+                    &owner,
+                    file.mode,
+                );
+            }
+            FileKind::Directory => {
+                write_provision_dir(&mut script, &file.target, &owner, file.mode);
+                for entry in &file.tree {
+                    let guest_path = format!("{}/{}", file.target, entry.relative);
+                    if entry.host_file.is_some() {
+                        write_provision_file(
+                            &mut script,
+                            &format!("{index}/{}", entry.relative),
+                            &guest_path,
+                            &owner,
+                            entry.mode,
+                        );
+                    } else {
+                        write_provision_dir(&mut script, &guest_path, &owner, entry.mode);
+                    }
+                }
+            }
+        }
+        writeln!(script, "echo \"openshell provision: \"{target}")
+            .expect("writing to String cannot fail");
+    }
+    script.push_str("rm -rf \"$stage_root\"\n");
+    script
+}
+
+fn write_provision_file(script: &mut String, staged: &str, target: &str, owner: &str, mode: u32) {
+    writeln!(
+        script,
+        "provision_file {} {} {owner} {mode:04o}",
+        shell_quote(staged),
+        shell_quote(target)
+    )
+    .expect("writing to String cannot fail");
+}
+
+fn write_provision_dir(script: &mut String, target: &str, owner: &str, mode: u32) {
+    writeln!(
+        script,
+        "provision_dir {} {owner} {mode:04o}",
+        shell_quote(target)
+    )
+    .expect("writing to String cannot fail");
+}
+
+/// Shared part of the drop-in. `ROOT_PREFIX` is the guest root as seen by the
+/// guest init (`/newroot`). Globbing is off so no path is ever expanded.
+const DROPIN_PRELUDE: &str = r#"#!/bin/sh
+# Generated by the OpenShell Firecracker VM driver: copy files provisioned
+# from the host into place, then remove the staging directory.
+set -euf
+root="${ROOT_PREFIX:-}"
+stage_root="$root/.openshell-provision"
+
+fail() {
+    echo "openshell provision: $*" >&2
+    exit 1
+}
+
+# make_parents PATH OWNER: create every missing ancestor directory of guest
+# path PATH, owned by OWNER with mode 0755. Existing directories are left as
+# they are.
+make_parents() {
+    parent="${1%/*}"
+    current=""
+    old_ifs="$IFS"
+    IFS=/
+    for part in ${parent#/}; do
+        current="$current/$part"
+        if [ ! -e "$root$current" ] && [ ! -L "$root$current" ]; then
+            mkdir "$root$current"
+            chown "$2" "$root$current"
+            chmod 0755 "$root$current"
+        elif [ ! -d "$root$current" ]; then
+            IFS="$old_ifs"
+            fail "$current exists and is not a directory"
+        fi
+    done
+    IFS="$old_ifs"
+}
+
+# provision_dir PATH OWNER MODE: make guest path PATH a directory. A directory
+# this creates is owned by OWNER with MODE; an existing one is left as it is.
+provision_dir() {
+    dst="$root$1"
+    if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -d "$dst" ]; }; then
+        fail "$1 exists and is not a directory"
+    fi
+    if [ ! -e "$dst" ]; then
+        mkdir "$dst"
+        chown "$2" "$dst"
+        chmod "$3" "$dst"
+    fi
+}
+
+# provision_file STAGED PATH OWNER MODE: replace guest path PATH with staged
+# file STAGED, owned by OWNER with MODE.
+provision_file() {
+    dst="$root$2"
+    if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+        fail "$2 is a directory; the source is a file"
+    fi
+    rm -f "$dst"
+    cp "$stage/$1" "$dst"
+    chown "$3" "$dst"
+    chmod "$4" "$dst"
+}
+
+"#;
+
+/// Overlay upper-layer path of a guest path.
+fn overlay_upper_path(guest_path: &str) -> String {
+    format!("/upper/{}", guest_path.trim_start_matches('/'))
+}
+
+/// Resolve the requests, stage what is due on this launch into the overlay
+/// disk, and return the drop-in that copies it into place. `None` when
+/// nothing is due.
+pub(crate) fn stage_files(
+    overlay_disk: &Path,
+    files: &[FileRequest],
+    config: &SandboxStorageConfig,
+    first_launch: bool,
+    generation: &str,
+    uid: u32,
+    gid: u32,
+) -> Result<Option<GuestInitDropin>, String> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let resolved = resolve_files(files, config)?;
+    let previous_stage_pending =
+        ext4_image_has_directory(overlay_disk, &overlay_upper_path(FILES_STAGE_DIR))?;
+    let due = due_files(&resolved, first_launch, previous_stage_pending);
+    if due.is_empty() {
+        return Ok(None);
+    }
+    let stage = overlay_upper_path(&format!("{FILES_STAGE_DIR}/{generation}"));
+    write_rootfs_image_tree(overlay_disk, &stage, &staging_entries(&due))?;
+    Ok(Some(GuestInitDropin::new(
+        FILES_DROPIN_NAME,
+        render_dropin(generation, &due, uid, gid),
+    )))
+}
 
 #[cfg(test)]
 mod tests {

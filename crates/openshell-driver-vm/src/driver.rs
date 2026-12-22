@@ -174,6 +174,15 @@ struct VmSandboxDriverConfig {
     rootfs_tar_path: Option<String>,
     #[serde(default)]
     mounts: Vec<VmMountConfig>,
+    /// Size of this sandbox's writable overlay disk.
+    #[serde(
+        default,
+        deserialize_with = "crate::sandbox_storage::deserialize_optional_mib"
+    )]
+    overlay_disk_mib: Option<u64>,
+    /// Files copied from the operator's files root into the guest.
+    #[serde(default)]
+    files: Vec<crate::sandbox_storage::FileRequest>,
 }
 
 impl VmSandboxDriverConfig {
@@ -374,6 +383,10 @@ pub struct VmDriverConfig {
     pub vcpus: u8,
     pub mem_mib: u32,
     pub overlay_disk_mib: u64,
+    /// Operator limits for per-sandbox storage requests (`overlay_disk_mib`,
+    /// `files`).
+    #[serde(default)]
+    pub sandbox_storage: crate::sandbox_storage::SandboxStorageConfig,
     pub guest_tls_ca: Option<PathBuf>,
     pub guest_tls_cert: Option<PathBuf>,
     pub guest_tls_key: Option<PathBuf>,
@@ -462,6 +475,7 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("vcpus", &self.vcpus)
             .field("mem_mib", &self.mem_mib)
             .field("overlay_disk_mib", &self.overlay_disk_mib)
+            .field("sandbox_storage", &self.sandbox_storage)
             .field("guest_tls_ca", &self.guest_tls_ca)
             .field("guest_tls_cert", &self.guest_tls_cert)
             .field("guest_tls_key", &self.guest_tls_key)
@@ -539,6 +553,7 @@ impl Default for VmDriverConfig {
             vcpus: DEFAULT_VCPUS,
             mem_mib: DEFAULT_MEM_MIB,
             overlay_disk_mib: DEFAULT_OVERLAY_DISK_MIB,
+            sandbox_storage: crate::sandbox_storage::SandboxStorageConfig::default(),
             guest_tls_ca: None,
             guest_tls_cert: None,
             guest_tls_key: None,
@@ -1239,6 +1254,7 @@ impl VmDriver {
         config.validate_sandbox_identity()?;
         config.validate_runtime_security_config()?;
         config.validate_bootstrap_image_config()?;
+        config.sandbox_storage.validate(config.overlay_disk_mib)?;
         config.validate_rootfs_tar_config()?;
         if config.grpc_endpoint.trim().is_empty() {
             return Err("openshell endpoint is required".to_string());
@@ -1653,6 +1669,15 @@ impl VmDriver {
             &self.config,
             sandbox_requests_gpu(sandbox),
         )?;
+        crate::sandbox_storage::validate_overlay_disk_mib(
+            driver_config.overlay_disk_mib,
+            &self.config.sandbox_storage,
+        )
+        .map_err(Status::invalid_argument)?;
+        // Resolve sources now, so a request naming a missing file or one
+        // outside the files root fails at create, not during provisioning.
+        crate::sandbox_storage::resolve_files(&driver_config.files, &self.config.sandbox_storage)
+            .map_err(Status::invalid_argument)?;
         let has_rootfs_tar = driver_config.rootfs_tar_path.is_some();
         if self.resolved_sandbox_image(sandbox).is_none() && !has_rootfs_tar {
             return Err(Status::failed_precondition(
@@ -1972,6 +1997,7 @@ impl VmDriver {
                     .spec
                     .as_ref()
                     .and_then(|spec| spec.workload_identity.as_ref()),
+                driver_config.overlay_disk_mib,
             )
             .await
             .map_err(|err| Status::internal(format!("prepare guest overlay disk failed: {err}")))?;
@@ -2096,6 +2122,30 @@ impl VmDriver {
             } else {
                 Status::failed_precondition(message)
             });
+        }
+
+        match self
+            .stage_provisioned_files(
+                &overlay_disk,
+                &driver_config.files,
+                overlay_preparation,
+                sandbox_owner_state,
+            )
+            .await
+        {
+            Ok(Some(dropin)) => plan.guest_init_dropins.push(dropin),
+            Ok(None) => {}
+            Err(err) => {
+                self.lifecycle_extensions
+                    .after_launch_failed(
+                        &sandbox,
+                        &state_dir,
+                        LaunchAbortReason::GuestPrepareFailed,
+                    )
+                    .await;
+                self.release_gpu(&sandbox.id);
+                return Err(err);
+            }
         }
 
         // The mount manifest is always written, even when empty, so an
@@ -3383,12 +3433,14 @@ impl VmDriver {
         owner_source_disk: &Path,
         preparation: OverlayPreparation,
         requested_identity: Option<&WorkloadIdentityRequest>,
+        overlay_disk_mib: Option<u64>,
     ) -> Result<SandboxOwnerIdentity, Status> {
         let overlay = preparation::OverlayRequest {
             source_disk: owner_source_disk.to_path_buf(),
             preparation,
             requested_identity: requested_identity
                 .map(preparation::WorkloadIdentitySelectors::from),
+            overlay_disk_mib,
         };
         match self
             .run_preparation_in_worker(sandbox_id, "", None, false, Some(overlay))
@@ -3399,6 +3451,43 @@ impl VmDriver {
                 Err(Status::internal("overlay worker returned an image result"))
             }
         }
+    }
+
+    /// Stage the sandbox's `driver_config.files` that are due on this launch
+    /// into the overlay disk, and return the guest init drop-in that copies
+    /// them into place as the sandbox owner.
+    async fn stage_provisioned_files(
+        &self,
+        overlay_disk: &Path,
+        files: &[crate::sandbox_storage::FileRequest],
+        overlay_preparation: OverlayPreparation,
+        owner: SandboxOwnerIdentity,
+    ) -> Result<Option<GuestInitDropin>, Status> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let overlay_disk = overlay_disk.to_path_buf();
+        let files = files.to_vec();
+        let config = self.config.sandbox_storage.clone();
+        let first_launch = overlay_preparation == OverlayPreparation::Fresh;
+        // Each launch stages into its own directory, so a stage left by a
+        // launch whose guest never copied it cannot collide with this one.
+        let mut generation = random_boundary_token()?;
+        generation.truncate(16);
+        tokio::task::spawn_blocking(move || {
+            crate::sandbox_storage::stage_files(
+                &overlay_disk,
+                &files,
+                &config,
+                first_launch,
+                &generation,
+                owner.uid,
+                owner.gid,
+            )
+        })
+        .await
+        .map_err(|err| Status::internal(format!("file provisioning task failed: {err}")))?
+        .map_err(|err| Status::failed_precondition(format!("provision sandbox files: {err}")))
     }
 
     /// The worker resolves the owner from the same state directory it will
@@ -3417,6 +3506,11 @@ impl VmDriver {
                 "overlay source must be a cached image",
             ));
         }
+        crate::sandbox_storage::validate_overlay_disk_mib(
+            overlay.overlay_disk_mib,
+            &self.config.sandbox_storage,
+        )
+        .map_err(Status::invalid_argument)?;
         let state_dir = sandbox_state_dir(&self.config.state_dir, sandbox_id)?;
         let overlay_disk = sandbox_runtime_disk_paths(&state_dir).overlay_disk;
         let requested_identity = overlay
@@ -3428,6 +3522,7 @@ impl VmDriver {
             &overlay.source_disk,
             overlay.preparation,
             requested_identity.as_ref(),
+            overlay.overlay_disk_mib,
         )
         .await
         .map_err(Status::internal)
@@ -3670,19 +3765,16 @@ impl VmDriver {
         owner_source_disk: &Path,
         preparation: OverlayPreparation,
         requested_identity: Option<&WorkloadIdentityRequest>,
+        requested_overlay_disk_mib: Option<u64>,
     ) -> Result<SandboxOwnerIdentity, String> {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let overlay_disk = overlay_disk.to_path_buf();
-        let overlay_size_bytes = self
-            .config
-            .overlay_disk_mib
+        // A sandbox's own size, else the driver's default. It sizes a new
+        // overlay only: a preserved one keeps the size it was created with.
+        let overlay_disk_mib = requested_overlay_disk_mib.unwrap_or(self.config.overlay_disk_mib);
+        let overlay_size_bytes = overlay_disk_mib
             .checked_mul(1024 * 1024)
-            .ok_or_else(|| {
-                format!(
-                    "overlay disk size {} MiB is too large",
-                    self.config.overlay_disk_mib
-                )
-            })?;
+            .ok_or_else(|| format!("overlay disk size {overlay_disk_mib} MiB is too large"))?;
         let (owner_state, write_owner_state) = sandbox_owner_state_for_launch(
             state_dir,
             &overlay_disk,
@@ -9632,6 +9724,7 @@ mod tests {
                 Path::new("/unused"),
                 OverlayPreparation::Fresh,
                 None,
+                None,
             )
             .instrument(parent)
             .await;
@@ -10244,6 +10337,7 @@ mod tests {
                 Path::new("/must-not-read-image"),
                 OverlayPreparation::PreserveExisting,
                 Some(&request),
+                None,
             )
             .await
             .unwrap_err();
@@ -10292,6 +10386,7 @@ mod tests {
                 requested_identity: Some(preparation::WorkloadIdentitySelectors::from(
                     &requested_identity,
                 )),
+                overlay_disk_mib: None,
             };
             // Exercise the serialized request and the same entry point the
             // worker uses, so dropping either selector cannot weaken the check.
@@ -11202,6 +11297,7 @@ mod tests {
                     "warm-b",
                     &plan.root_disk,
                     OverlayPreparation::Fresh,
+                    None,
                     None,
                 )
                 .await

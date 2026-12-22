@@ -246,6 +246,89 @@ pub fn set_rootfs_image_file_mode(
     )
 }
 
+/// Write a tree of files into an ext4 image in one `debugfs` session.
+///
+/// `guest_dir` is created, along with any missing ancestors, and must not
+/// exist yet. `entries` are `/`-separated paths relative to it, each parent
+/// before its children: `Some(host file)` is copied, `None` is a directory.
+/// Ownership and modes are left to the caller.
+pub fn write_rootfs_image_tree(
+    image_path: &Path,
+    guest_dir: &str,
+    entries: &[(String, Option<PathBuf>)],
+) -> Result<(), String> {
+    let quote = |path: &str| {
+        debugfs_quote_absolute_path(path)
+            .ok_or_else(|| format!("invalid debugfs guest path '{path}'"))
+    };
+    if ext4_image_has_directory(image_path, guest_dir)? {
+        return Err(format!(
+            "'{guest_dir}' already exists in {}",
+            image_path.display()
+        ));
+    }
+    let mut commands = Vec::new();
+    let mut current = String::new();
+    let mut missing = false;
+    for part in guest_dir.split('/').filter(|part| !part.is_empty()) {
+        current.push('/');
+        current.push_str(part);
+        // Once one ancestor is missing, none below it can exist.
+        missing = missing || !ext4_image_has_directory(image_path, &current)?;
+        if missing {
+            commands.push(format!("mkdir {}", quote(&current)?));
+        }
+    }
+    for (relative, host_file) in entries {
+        let guest = quote(&format!("{guest_dir}/{relative}"))?;
+        match host_file {
+            Some(host) => {
+                let host = debugfs_quote_argument(&host.to_string_lossy())
+                    .ok_or_else(|| format!("invalid host path '{}'", host.display()))?;
+                commands.push(format!("write {host} {guest}"));
+            }
+            None => commands.push(format!("mkdir {guest}")),
+        }
+    }
+    run_debugfs_batch_checked(image_path, &commands)
+}
+
+/// Run a `debugfs` batch and fail if any command in it failed. `debugfs -f`
+/// exits 0 regardless; a failed command is reported only on stderr, after the
+/// version banner.
+fn run_debugfs_batch_checked(image_path: &Path, commands: &[String]) -> Result<(), String> {
+    let command_path = temporary_injection_path(image_path);
+    let mut contents = commands.join("\n");
+    contents.push('\n');
+    fs::write(&command_path, contents)
+        .map_err(|e| format!("write {}: {e}", command_path.display()))?;
+    let output = e2fs_command("debugfs").and_then(|mut command| {
+        command
+            .arg("-w")
+            .arg("-f")
+            .arg(&command_path)
+            .arg(image_path)
+            .output()
+            .map_err(|error| format!("run debugfs: {error}"))
+    });
+    let _ = fs::remove_file(&command_path);
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failures: Vec<&str> = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("debugfs "))
+        .collect();
+    if output.status.success() && failures.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "debugfs batch failed for {} with status {}: {}",
+        image_path.display(),
+        output.status,
+        failures.join("; ")
+    ))
+}
+
 const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT4_SUPERBLOCK_SIZE: usize = 1024;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
