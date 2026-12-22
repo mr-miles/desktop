@@ -330,6 +330,28 @@ pub struct Args {
     /// 0 removes nothing.
     #[arg(long, env = "OPENSHELL_VM_IMAGE_CACHE_MAX_IDLE_HOURS", default_value_t = 0)]
     image_cache_max_idle_hours: u64,
+
+    /// Largest overlay disk a sandbox may request with
+    /// `driver_config.overlay_disk_mib`.
+    #[arg(
+        long,
+        env = "OPENSHELL_VM_MAX_OVERLAY_DISK_MIB",
+        default_value_t = openshell_driver_vm::sandbox_storage::DEFAULT_MAX_OVERLAY_DISK_MIB
+    )]
+    max_overlay_disk_mib: u64,
+
+    /// Host directory that `driver_config.files` sources are read from. Unset,
+    /// sandboxes cannot request files.
+    #[arg(long, env = "OPENSHELL_VM_FILES_ROOT")]
+    files_root: Option<PathBuf>,
+
+    /// Total bytes of files one sandbox may provision.
+    #[arg(
+        long,
+        env = "OPENSHELL_VM_FILES_MAX_BYTES",
+        default_value_t = openshell_driver_vm::sandbox_storage::DEFAULT_MAX_FILES_BYTES
+    )]
+    files_max_bytes: u64,
 }
 
 impl Args {
@@ -356,6 +378,11 @@ impl Args {
             supervisor_otlp: self.otlp.supervisor_otlp(),
             supervisor_gateway_name: self.gateway_name.clone(),
             state_dir: self.state_dir.clone(),
+            sandbox_storage: openshell_driver_vm::sandbox_storage::SandboxStorageConfig {
+                max_overlay_disk_mib: self.max_overlay_disk_mib,
+                files_root: self.files_root.clone(),
+                max_files_bytes: self.files_max_bytes,
+            },
             image_cache_max_idle_hours: self.image_cache_max_idle_hours,
             default_workdir: self.default_workdir.clone(),
             launcher_bin: self.launcher_bin.clone(),

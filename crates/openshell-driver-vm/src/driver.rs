@@ -24,10 +24,11 @@ use crate::lifecycle::{
 };
 use crate::rootfs::{
     clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size, create_rootfs_image_from_dir,
-    ext4_image_has_directory, extract_rootfs_archive_to, prepare_sandbox_rootfs_from_image_root,
-    recover_rootfs_image, remove_rootfs_image_file, sandbox_guest_init_arg,
-    sandbox_guest_init_path, sandbox_guest_runtime_identity, sandbox_guest_user_ids_from_image,
-    sandbox_guest_user_ids_from_overlay_image, set_rootfs_image_file_mode, write_rootfs_image_file,
+    ext4_filesystem_size_bytes, ext4_image_has_directory, extract_rootfs_archive_to,
+    prepare_sandbox_rootfs_from_image_root, recover_rootfs_image, remove_rootfs_image_file,
+    sandbox_guest_init_arg, sandbox_guest_init_path, sandbox_guest_runtime_identity,
+    sandbox_guest_user_ids_from_image, sandbox_guest_user_ids_from_overlay_image,
+    set_rootfs_image_file_mode, write_rootfs_image_file,
 };
 use crate::runtime::VmBackend;
 use crate::sandbox_binary::{load_sandbox_binary, validate_sandbox_runtime_path};
@@ -174,6 +175,15 @@ struct VmSandboxDriverConfig {
     rootfs_tar_path: Option<String>,
     #[serde(default)]
     mounts: Vec<VmMountConfig>,
+    /// Size of this sandbox's writable overlay disk.
+    #[serde(
+        default,
+        deserialize_with = "crate::sandbox_storage::deserialize_optional_mib"
+    )]
+    overlay_disk_mib: Option<u64>,
+    /// Files copied from the operator's files root into the guest.
+    #[serde(default)]
+    files: Vec<crate::sandbox_storage::FileRequest>,
 }
 
 impl VmSandboxDriverConfig {
@@ -425,6 +435,10 @@ pub struct VmDriverConfig {
     pub vcpus: u8,
     pub mem_mib: u32,
     pub overlay_disk_mib: u64,
+    /// Operator limits for per-sandbox storage requests (`overlay_disk_mib`,
+    /// `files`).
+    #[serde(default)]
+    pub sandbox_storage: crate::sandbox_storage::SandboxStorageConfig,
     pub guest_tls_ca: Option<PathBuf>,
     pub guest_tls_cert: Option<PathBuf>,
     pub guest_tls_key: Option<PathBuf>,
@@ -517,6 +531,7 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("vcpus", &self.vcpus)
             .field("mem_mib", &self.mem_mib)
             .field("overlay_disk_mib", &self.overlay_disk_mib)
+            .field("sandbox_storage", &self.sandbox_storage)
             .field("guest_tls_ca", &self.guest_tls_ca)
             .field("guest_tls_cert", &self.guest_tls_cert)
             .field("guest_tls_key", &self.guest_tls_key)
@@ -598,6 +613,7 @@ impl Default for VmDriverConfig {
             vcpus: DEFAULT_VCPUS,
             mem_mib: DEFAULT_MEM_MIB,
             overlay_disk_mib: DEFAULT_OVERLAY_DISK_MIB,
+            sandbox_storage: crate::sandbox_storage::SandboxStorageConfig::default(),
             guest_tls_ca: None,
             guest_tls_cert: None,
             guest_tls_key: None,
@@ -1341,6 +1357,7 @@ impl VmDriver {
         config.validate_bootstrap_image_config()?;
         config.default_workdir = crate::image_workdir::validate_default_working_dir(&config.default_workdir)
             .map_err(|err| format!("invalid default_workdir: {err}"))?;
+        config.sandbox_storage.validate(config.overlay_disk_mib)?;
         config.validate_rootfs_tar_config()?;
         if config.grpc_endpoint.trim().is_empty() {
             return Err("openshell endpoint is required".to_string());
@@ -1759,6 +1776,15 @@ impl VmDriver {
             &self.config,
             sandbox_requests_gpu(sandbox),
         )?;
+        crate::sandbox_storage::validate_overlay_disk_mib(
+            driver_config.overlay_disk_mib,
+            &self.config.sandbox_storage,
+        )
+        .map_err(Status::invalid_argument)?;
+        // Resolve sources now, so a request naming a missing file or one
+        // outside the files root fails at create, not during provisioning.
+        crate::sandbox_storage::resolve_files(&driver_config.files, &self.config.sandbox_storage)
+            .map_err(Status::invalid_argument)?;
         let has_rootfs_tar = driver_config.rootfs_tar_path.is_some();
         if self.resolved_sandbox_image(sandbox).is_none() && !has_rootfs_tar {
             return Err(Status::failed_precondition(
@@ -2098,6 +2124,7 @@ impl VmDriver {
                     .spec
                     .as_ref()
                     .and_then(|spec| spec.workload_identity.as_ref()),
+                driver_config.overlay_disk_mib,
             )
             .await
             .map_err(|err| Status::internal(format!("prepare guest overlay disk failed: {err}")))?;
@@ -2239,6 +2266,30 @@ impl VmDriver {
                     crate::image_workdir::guest_dropin(&workdir, link.as_deref()),
                 ),
             );
+        }
+
+        match self
+            .stage_provisioned_files(
+                &overlay_disk,
+                &driver_config.files,
+                overlay_preparation,
+                sandbox_owner_state,
+            )
+            .await
+        {
+            Ok(Some(dropin)) => plan.guest_init_dropins.push(dropin),
+            Ok(None) => {}
+            Err(err) => {
+                self.lifecycle_extensions
+                    .after_launch_failed(
+                        &sandbox,
+                        &state_dir,
+                        LaunchAbortReason::GuestPrepareFailed,
+                    )
+                    .await;
+                self.release_gpu(&sandbox.id);
+                return Err(err);
+            }
         }
 
         // The mount manifest is always written, even when empty, so an
@@ -3762,12 +3813,14 @@ impl VmDriver {
         owner_source_disk: &Path,
         preparation: OverlayPreparation,
         requested_identity: Option<&WorkloadIdentityRequest>,
+        overlay_disk_mib: Option<u64>,
     ) -> Result<SandboxOwnerIdentity, Status> {
         let overlay = preparation::OverlayRequest {
             source_disk: owner_source_disk.to_path_buf(),
             preparation,
             requested_identity: requested_identity
                 .map(preparation::WorkloadIdentitySelectors::from),
+            overlay_disk_mib,
         };
         match self
             .run_preparation_in_worker(sandbox_id, "", None, false, Some(overlay))
@@ -3778,6 +3831,43 @@ impl VmDriver {
                 Err(Status::internal("overlay worker returned an image result"))
             }
         }
+    }
+
+    /// Stage the sandbox's `driver_config.files` that are due on this launch
+    /// into the overlay disk, and return the guest init drop-in that copies
+    /// them into place as the sandbox owner.
+    async fn stage_provisioned_files(
+        &self,
+        overlay_disk: &Path,
+        files: &[crate::sandbox_storage::FileRequest],
+        overlay_preparation: OverlayPreparation,
+        owner: SandboxOwnerIdentity,
+    ) -> Result<Option<GuestInitDropin>, Status> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let overlay_disk = overlay_disk.to_path_buf();
+        let files = files.to_vec();
+        let config = self.config.sandbox_storage.clone();
+        let first_launch = overlay_preparation == OverlayPreparation::Fresh;
+        // Each launch stages into its own directory, so a stage left by a
+        // launch whose guest never copied it cannot collide with this one.
+        let mut generation = random_boundary_token()?;
+        generation.truncate(16);
+        tokio::task::spawn_blocking(move || {
+            crate::sandbox_storage::stage_files(
+                &overlay_disk,
+                &files,
+                &config,
+                first_launch,
+                &generation,
+                owner.uid,
+                owner.gid,
+            )
+        })
+        .await
+        .map_err(|err| Status::internal(format!("file provisioning task failed: {err}")))?
+        .map_err(|err| Status::failed_precondition(format!("provision sandbox files: {err}")))
     }
 
     /// The worker resolves the owner from the same state directory it will
@@ -3796,6 +3886,11 @@ impl VmDriver {
                 "overlay source must be a cached image",
             ));
         }
+        crate::sandbox_storage::validate_overlay_disk_mib(
+            overlay.overlay_disk_mib,
+            &self.config.sandbox_storage,
+        )
+        .map_err(Status::invalid_argument)?;
         let state_dir = sandbox_state_dir(&self.config.state_dir, sandbox_id)?;
         let overlay_disk = sandbox_runtime_disk_paths(&state_dir).overlay_disk;
         let requested_identity = overlay
@@ -3807,6 +3902,7 @@ impl VmDriver {
             &overlay.source_disk,
             overlay.preparation,
             requested_identity.as_ref(),
+            overlay.overlay_disk_mib,
         )
         .await
         .map_err(Status::internal)
@@ -4049,19 +4145,16 @@ impl VmDriver {
         owner_source_disk: &Path,
         preparation: OverlayPreparation,
         requested_identity: Option<&WorkloadIdentityRequest>,
+        requested_overlay_disk_mib: Option<u64>,
     ) -> Result<SandboxOwnerIdentity, String> {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let overlay_disk = overlay_disk.to_path_buf();
-        let overlay_size_bytes = self
-            .config
-            .overlay_disk_mib
+        // A sandbox's own size, else the driver's default. It sizes a new
+        // overlay only: a preserved one keeps the size it was created with.
+        let overlay_disk_mib = requested_overlay_disk_mib.unwrap_or(self.config.overlay_disk_mib);
+        let overlay_size_bytes = overlay_disk_mib
             .checked_mul(1024 * 1024)
-            .ok_or_else(|| {
-                format!(
-                    "overlay disk size {} MiB is too large",
-                    self.config.overlay_disk_mib
-                )
-            })?;
+            .ok_or_else(|| format!("overlay disk size {overlay_disk_mib} MiB is too large"))?;
         let (owner_state, write_owner_state) = sandbox_owner_state_for_launch(
             state_dir,
             &overlay_disk,
@@ -4115,20 +4208,10 @@ impl VmDriver {
                 // metadata errors still go through the preservation checks.
                 fs::create_dir_all(&staging_dir).map_err(|error| error.to_string())?;
                 let staging_overlay = staging_dir.join(SANDBOX_OVERLAY_IMAGE);
-                prepare_sandbox_overlay_image(
-                    &template_path,
-                    &staging_overlay,
-                    preparation,
-                    overlay_size_bytes,
-                )?;
+                prepare_sandbox_overlay_image(&template_path, &staging_overlay, preparation)?;
                 fs::rename(&staging_overlay, &overlay_disk).map_err(|error| error.to_string())
             } else {
-                prepare_sandbox_overlay_image(
-                    &template_path,
-                    &overlay_disk,
-                    preparation,
-                    overlay_size_bytes,
-                )
+                prepare_sandbox_overlay_image(&template_path, &overlay_disk, preparation)
             }
         })
         .await
@@ -8430,24 +8513,35 @@ fn create_sandbox_overlay_image_from_template(
     clone_or_copy_sparse_file(template_path, overlay_disk)
 }
 
+/// Create the sandbox's overlay from the template, or keep the existing one.
+///
+/// The configured `overlay_disk_mib` sizes only a new overlay. A preserved
+/// overlay is checked against its own filesystem, so changing the configured
+/// size does not stop existing sandboxes from starting, and an operator can
+/// grow a stopped sandbox's disk offline (`truncate`, then `resize2fs`). The
+/// check rejects a file that cannot hold the filesystem it carries, such as a
+/// truncated or half-copied disk; `recover_rootfs_image` then checks the
+/// filesystem itself before the driver touches it.
 fn prepare_sandbox_overlay_image(
     template_path: &Path,
     overlay_disk: &Path,
     preparation: OverlayPreparation,
-    expected_size_bytes: u64,
 ) -> Result<(), String> {
     if preparation == OverlayPreparation::PreserveExisting {
         match fs::metadata(overlay_disk) {
-            Ok(metadata) if metadata.is_file() && metadata.len() == expected_size_bytes => {
-                return Ok(());
-            }
             Ok(metadata) if metadata.is_file() => {
-                return Err(format!(
-                    "existing overlay disk '{}' has size {}, expected {}",
-                    overlay_disk.display(),
-                    metadata.len(),
-                    expected_size_bytes
-                ));
+                let filesystem_bytes = ext4_filesystem_size_bytes(overlay_disk)
+                    .map_err(|err| format!("existing overlay disk is unusable: {err}"))?;
+                if metadata.len() < filesystem_bytes {
+                    return Err(format!(
+                        "existing overlay disk '{}' is {} bytes, smaller than the {} bytes \
+                         its ext4 filesystem needs",
+                        overlay_disk.display(),
+                        metadata.len(),
+                        filesystem_bytes
+                    ));
+                }
+                return Ok(());
             }
             Ok(_) => {
                 return Err(format!(
@@ -10380,6 +10474,7 @@ mod tests {
                 Path::new("/unused"),
                 OverlayPreparation::Fresh,
                 None,
+                None,
             )
             .instrument(parent)
             .await;
@@ -10992,6 +11087,7 @@ mod tests {
                 Path::new("/must-not-read-image"),
                 OverlayPreparation::PreserveExisting,
                 Some(&request),
+                None,
             )
             .await
             .unwrap_err();
@@ -11040,6 +11136,7 @@ mod tests {
                 requested_identity: Some(preparation::WorkloadIdentitySelectors::from(
                     &requested_identity,
                 )),
+                overlay_disk_mib: None,
             };
             // Exercise the serialized request and the same entry point the
             // worker uses, so dropping either selector cannot weaken the check.
@@ -11951,6 +12048,7 @@ mod tests {
                     &plan.root_disk,
                     OverlayPreparation::Fresh,
                     None,
+                    None,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -12267,22 +12365,148 @@ mod tests {
 
     #[test]
     fn prepare_sandbox_overlay_preserves_existing_overlay_on_start() {
+        // A preserved overlay must now carry an ext4 superblock, so this uses
+        // a disk that holds one rather than arbitrary bytes.
+        let created = 256 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(256, created, created);
+
+        result.expect("preserve existing overlay");
+        assert_overlay_kept(&base, created);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    const FAKE_EXT4_BLOCK_SIZE: u64 = 4096;
+
+    /// Write a sparse file of `file_len` bytes holding just an ext4 superblock
+    /// for a filesystem of `filesystem_blocks` 4 KiB blocks, then a marker
+    /// so a test can tell this disk from the template.
+    fn write_fake_ext4_disk(path: &Path, filesystem_blocks: u32, file_len: u64) {
+        let mut superblock = [0_u8; 1024];
+        superblock[0x04..0x08].copy_from_slice(&filesystem_blocks.to_le_bytes());
+        superblock[0x18..0x1c].copy_from_slice(&2_u32.to_le_bytes());
+        superblock[0x38..0x3a].copy_from_slice(&0xEF53_u16.to_le_bytes());
+        let mut bytes = vec![0_u8; 1024];
+        bytes.extend_from_slice(&superblock);
+        bytes.extend_from_slice(b"saved-overlay");
+        std::fs::write(path, &bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(file_len)
+            .unwrap();
+    }
+
+    /// Resume a sandbox whose overlay holds a filesystem of
+    /// `filesystem_blocks` in a file of `file_len` bytes, while the driver is
+    /// configured with an `overlay_disk_mib` of `configured_bytes`. The
+    /// configured size no longer reaches the check for a preserved overlay;
+    /// the tests keep it to show which configuration each case covers.
+    fn resume_fake_overlay(
+        filesystem_blocks: u32,
+        file_len: u64,
+        _configured_bytes: u64,
+    ) -> (PathBuf, Result<(), String>) {
         let base = unique_temp_dir();
         std::fs::create_dir_all(&base).unwrap();
         let template = base.join("template.ext4");
         let overlay = base.join("overlay.ext4");
         std::fs::write(&template, b"fresh-overlay").unwrap();
-        std::fs::write(&overlay, b"saved-overlay").unwrap();
-
-        prepare_sandbox_overlay_image(
+        write_fake_ext4_disk(&overlay, filesystem_blocks, file_len);
+        let result = prepare_sandbox_overlay_image(
             &template,
             &overlay,
             OverlayPreparation::PreserveExisting,
-            "saved-overlay".len() as u64,
-        )
-        .expect("preserve existing overlay");
+        );
+        (base, result)
+    }
 
-        assert_eq!(std::fs::read(&overlay).unwrap(), b"saved-overlay");
+    fn assert_overlay_kept(base: &Path, file_len: u64) {
+        let overlay = std::fs::read(base.join("overlay.ext4")).unwrap();
+        assert_eq!(overlay.len() as u64, file_len);
+        assert_eq!(
+            &overlay[2048..2048 + "saved-overlay".len()],
+            b"saved-overlay"
+        );
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_keeps_an_overlay_after_the_driver_default_grows() {
+        // Created under a 1 MiB default; the operator has since raised it.
+        let created = 256 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(256, created, 2 * created);
+
+        result.expect("an existing sandbox must still start after the default changes");
+        assert_overlay_kept(&base, created);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_keeps_an_overlay_after_the_driver_default_shrinks() {
+        // Created under a 4 MiB default; the operator has since lowered it.
+        let created = 1024 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(1024, created, created / 4);
+
+        result.expect("an existing sandbox must still start after the default changes");
+        assert_overlay_kept(&base, created);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_keeps_an_overlay_grown_offline() {
+        // The operator grew the stopped sandbox's file. Whether or not the
+        // filesystem has been resized to fill it yet, the disk is sound.
+        let created = 256 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(256, 4 * created, created);
+
+        result.expect("a disk larger than its filesystem is kept");
+        assert_overlay_kept(&base, 4 * created);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_rejects_a_disk_smaller_than_its_filesystem() {
+        // A truncated or half-copied disk: the filesystem runs past the end,
+        // even though the file happens to match the configured size.
+        let truncated = 128 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(256, truncated, truncated);
+
+        let error = result.expect_err("a truncated overlay must not be used");
+        assert!(error.contains(&truncated.to_string()), "{error}");
+        assert!(
+            error.contains(&(256 * FAKE_EXT4_BLOCK_SIZE).to_string()),
+            "{error}"
+        );
+        assert_overlay_kept(&base, truncated);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_rejects_a_disk_without_an_ext4_filesystem() {
+        let base = unique_temp_dir();
+        std::fs::create_dir_all(&base).unwrap();
+        let template = base.join("template.ext4");
+        let overlay = base.join("overlay.ext4");
+        std::fs::write(&template, b"fresh-overlay").unwrap();
+        std::fs::write(&overlay, b"unreadable partial overlay").unwrap();
+
+        let error = prepare_sandbox_overlay_image(
+            &template,
+            &overlay,
+            OverlayPreparation::PreserveExisting,
+        )
+        .expect_err("a disk without an ext4 superblock must not be used");
+
+        assert!(error.contains("not an ext4 filesystem"), "{error}");
+        assert_eq!(
+            std::fs::read(&overlay).unwrap(),
+            b"unreadable partial overlay"
+        );
 
         let _ = std::fs::remove_dir_all(base);
     }
@@ -12295,13 +12519,8 @@ mod tests {
         let overlay = base.join("overlay.ext4");
         std::fs::write(&template, b"fresh-overlay").unwrap();
 
-        prepare_sandbox_overlay_image(
-            &template,
-            &overlay,
-            OverlayPreparation::PreserveExisting,
-            "fresh-overlay".len() as u64,
-        )
-        .expect("create missing overlay");
+        prepare_sandbox_overlay_image(&template, &overlay, OverlayPreparation::PreserveExisting)
+            .expect("create missing overlay");
 
         assert_eq!(std::fs::read(&overlay).unwrap(), b"fresh-overlay");
 
@@ -16099,6 +16318,146 @@ while :; do sleep 0.05; done"#,
             .expect("snapshots before the end of the stream");
         assert_eq!(last_condition.reason, "Starting");
         assert!(last_condition.message.contains("shutting down"));
+    }
+
+    fn sandbox_with_driver_config(json: serde_json::Value) -> Sandbox {
+        let serde_json::Value::Object(object) = json else {
+            panic!("driver_config must be an object");
+        };
+        Sandbox {
+            id: "sandbox-123".to_string(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image: "example/image:latest".to_string(),
+                    driver_config: Some(
+                        openshell_core::proto_struct::json_object_to_struct(object).unwrap(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn driver_config_carries_overlay_size_and_files() {
+        let sandbox = sandbox_with_driver_config(serde_json::json!({
+            "overlay_disk_mib": 16384,
+            "files": [
+                {"source": "app.toml", "target": "/etc/app/app.toml", "mode": "0640"},
+                {"source": "seed", "target": "/sandbox/seed", "owner": "root", "refresh": true},
+            ],
+        }));
+        let config = VmSandboxDriverConfig::from_sandbox(&sandbox).unwrap();
+        assert_eq!(config.overlay_disk_mib, Some(16384));
+        assert_eq!(config.files.len(), 2);
+        assert_eq!(config.files[0].mode.as_deref(), Some("0640"));
+        assert_eq!(
+            config.files[1].owner,
+            crate::sandbox_storage::FileOwner::Root
+        );
+        assert!(config.files[1].refresh);
+
+        let typo = sandbox_with_driver_config(serde_json::json!({"overlay_disk_size": 1024}));
+        assert!(VmSandboxDriverConfig::from_sandbox(&typo).is_err());
+    }
+
+    #[test]
+    fn validate_sandbox_bounds_the_requested_overlay_size() {
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.allow_driver_config = true;
+        driver.config.sandbox_storage.max_overlay_disk_mib = 8192;
+
+        let within = sandbox_with_driver_config(serde_json::json!({"overlay_disk_mib": 8192}));
+        driver
+            .validate_sandbox(&within)
+            .expect("size within the limit");
+
+        for mib in [8193_u64, crate::sandbox_storage::MIN_OVERLAY_DISK_MIB - 1] {
+            let sandbox = sandbox_with_driver_config(serde_json::json!({"overlay_disk_mib": mib}));
+            let err = driver
+                .validate_sandbox(&sandbox)
+                .expect_err("size outside the limit");
+            assert_eq!(err.code(), Code::InvalidArgument);
+            assert!(
+                err.message().contains("overlay_disk_mib"),
+                "{}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn validate_sandbox_resolves_files_inside_the_operator_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("app.toml"), "x = 1\n").unwrap();
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.allow_driver_config = true;
+        let request = |source: &str| {
+            sandbox_with_driver_config(serde_json::json!({
+                "files": [{"source": source, "target": "/etc/app/app.toml"}],
+            }))
+        };
+
+        let err = driver
+            .validate_sandbox(&request("app.toml"))
+            .expect_err("files need a configured root");
+        assert!(
+            err.message().contains("OPENSHELL_VM_FILES_ROOT"),
+            "{}",
+            err.message()
+        );
+
+        driver.config.sandbox_storage.files_root = Some(root.path().to_path_buf());
+        driver
+            .validate_sandbox(&request("app.toml"))
+            .expect("a file inside the root");
+        for source in ["missing.toml", "../app.toml", "/etc/passwd"] {
+            let err = driver
+                .validate_sandbox(&request(source))
+                .expect_err("source outside the root or missing");
+            assert_eq!(err.code(), Code::InvalidArgument, "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn requested_overlay_size_overrides_the_driver_default() {
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        // An oversized request must fail before any disk I/O, which shows the
+        // requested size, not the driver default, is the one used.
+        let error = driver
+            .prepare_runtime_overlay(
+                Path::new("/unused"),
+                Path::new("/unused"),
+                Path::new("/unused"),
+                OverlayPreparation::Fresh,
+                None,
+                Some(u64::MAX),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains(&u64::MAX.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn overlay_worker_rejects_a_size_beyond_the_operator_limit() {
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.sandbox_storage.max_overlay_disk_mib = 8192;
+        let request = preparation::OverlayRequest {
+            source_disk: image_cache_root_dir(&driver.config.state_dir).join("image.ext4"),
+            preparation: OverlayPreparation::Fresh,
+            requested_identity: None,
+            overlay_disk_mib: Some(8193),
+        };
+        let wire = serde_json::to_vec(&request).unwrap();
+        let decoded = serde_json::from_slice(&wire).unwrap();
+        let error = driver
+            .prepare_requested_overlay("sandbox-123", decoded)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert!(error.message().contains("8192"), "{}", error.message());
     }
 
     #[tokio::test]

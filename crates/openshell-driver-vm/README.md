@@ -128,7 +128,7 @@ Select the VM driver with `--compute-driver vm`, `OPENSHELL_COMPUTE_DRIVER=vm`, 
 | `sandbox_runtime_path` | unset | Required. Host path to the static Linux `openshell-sandbox` binary that runs as guest PID 1. The standalone driver accepts `--sandbox-runtime-path`. The driver refuses to start when it is unset, unreadable, or not a Linux ELF file, and gateway auto-detection then reports the driver as unavailable. The file is read each time a bootstrap root disk is prepared and its contents are part of the root disk cache key, so a replaced binary takes effect for the next sandbox. It is never looked up on `$PATH`. |
 | `vcpus` | `2` | vCPUs per sandbox. |
 | `mem_mib` | `2048` | Memory per sandbox, in MiB. |
-| `overlay_disk_mib` | `4096` | Sparse writable overlay disk size per sandbox, in MiB. |
+| `overlay_disk_mib` | `4096` | Sparse writable overlay disk size per sandbox, in MiB. Applies to new overlays only. |
 | `krun_log_level` | `1` | libkrun verbosity (0-5). |
 | `guest_tls_ca` | unset | Historical key name for the host supervisor's gateway CA certificate. Required when `grpc_endpoint` uses `https://`; never copied into the guest. |
 | `https_proxy` | unset | Corporate forward proxy (`http://host:port` or `https://host:port`) that host control chains policy-approved TLS CONNECT egress through. Host-loopback proxy URLs work because control runs on the gateway host. |
@@ -208,6 +208,14 @@ rootfs is used directly. Writes to `/sandbox` and other mutable paths land in
 the overlay while cached image disks remain unchanged. The overlay disk must be
 large enough to hold the compressed payload, unpacked rootfs, and sandbox writes
 during the first prepare.
+
+`overlay_disk_mib` sizes only a new overlay. When a sandbox resumes, the driver
+keeps its existing `overlay.ext4` whatever the current setting, after checking
+that the file is at least as large as the ext4 filesystem recorded in its
+superblock and running `e2fsck -p`. A truncated or non-ext4 disk fails the
+start. To grow a stopped sandbox's overlay, run `e2fsck -f`, `truncate -s`
+the file to the new size, then `resize2fs` it. To shrink one, run `resize2fs`
+to the smaller size before truncating.
 
 The driver also writes the accepted `DriverSandbox` launch request to
 `<state-dir>/sandboxes/<id>/sandbox.pb`. If the gateway restarts, it starts a
@@ -361,3 +369,27 @@ preparations or overlay templates. A removal renames the entry first, so a half-
 hit, and a pass finishes removals a crash interrupted. A sandbox that is provisioning holds the cache shared, and cleanup
 runs after it. Cleanup is skipped, with a warning, while the sandbox binary at `sandbox_runtime_path` cannot be read,
 because this build's bootstrap disks cannot be told apart without it. The launched mode does not take the setting.
+
+## Per-sandbox storage
+
+A sandbox can carry two storage requests in its `driver_config`:
+
+- `overlay_disk_mib`: the size of its writable overlay disk, from 256 MiB up to `--max-overlay-disk-mib`
+  (`OPENSHELL_VM_MAX_OVERLAY_DISK_MIB`, default 65536). It sizes a new overlay only. The disk is a sparse file, so the
+  host spends only what the guest writes. Without it the sandbox gets the driver-wide `overlay_disk_mib`.
+- `files`: files and directories copied from the host into the guest, each with a `source`, a `target`, and optionally
+  `mode`, `owner` (`sandbox` or `root`) and `refresh`. Every `source` is a path relative to `--files-root`
+  (`OPENSHELL_VM_FILES_ROOT`), so a request can only name content the operator put there, and without a files root a
+  request for files is refused. `target` is an absolute guest path outside the paths the guest owns (`/proc`, `/sys`,
+  `/dev`, `/run`, `/tmp`, `/opt/openshell`, `/overlay` and the driver's own state). `--files-max-bytes`
+  (`OPENSHELL_VM_FILES_MAX_BYTES`, default 256 MiB) bounds what one sandbox may provision.
+
+Both are validated when the sandbox is created, so a request naming a missing file or one outside the files root fails
+there and not during provisioning.
+
+Files reach the guest in two steps, without a new device. Before the VM boots, the driver writes the selected files into
+a private staging directory in the overlay's upper layer. A guest init drop-in, which runs as root before the supervisor
+starts, creates any missing parent directories of each target, copies the staged content into place with the requested
+owner and mode, and removes the staging directory. Entries are provisioned on the sandbox's first launch; an entry with
+`refresh: true` is copied again on every start. If a previous launch staged files the guest never copied, every entry is
+staged again. The launched mode does not take the operator settings.

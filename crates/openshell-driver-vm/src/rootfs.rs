@@ -246,6 +246,149 @@ pub fn set_rootfs_image_file_mode(
     )
 }
 
+/// Write a tree of files into an ext4 image in one `debugfs` session.
+///
+/// `guest_dir` is created, along with any missing ancestors, and must not
+/// exist yet. `entries` are `/`-separated paths relative to it, each parent
+/// before its children: `Some(host file)` is copied, `None` is a directory.
+/// Ownership and modes are left to the caller.
+pub fn write_rootfs_image_tree(
+    image_path: &Path,
+    guest_dir: &str,
+    entries: &[(String, Option<PathBuf>)],
+) -> Result<(), String> {
+    let quote = |path: &str| {
+        debugfs_quote_absolute_path(path)
+            .ok_or_else(|| format!("invalid debugfs guest path '{path}'"))
+    };
+    if ext4_image_has_directory(image_path, guest_dir)? {
+        return Err(format!(
+            "'{guest_dir}' already exists in {}",
+            image_path.display()
+        ));
+    }
+    let mut commands = Vec::new();
+    let mut current = String::new();
+    let mut missing = false;
+    for part in guest_dir.split('/').filter(|part| !part.is_empty()) {
+        current.push('/');
+        current.push_str(part);
+        // Once one ancestor is missing, none below it can exist.
+        missing = missing || !ext4_image_has_directory(image_path, &current)?;
+        if missing {
+            commands.push(format!("mkdir {}", quote(&current)?));
+        }
+    }
+    for (relative, host_file) in entries {
+        let guest = quote(&format!("{guest_dir}/{relative}"))?;
+        match host_file {
+            Some(host) => {
+                let host = debugfs_quote_argument(&host.to_string_lossy())
+                    .ok_or_else(|| format!("invalid host path '{}'", host.display()))?;
+                commands.push(format!("write {host} {guest}"));
+            }
+            None => commands.push(format!("mkdir {guest}")),
+        }
+    }
+    run_debugfs_batch_checked(image_path, &commands)
+}
+
+/// Run a `debugfs` batch and fail if any command in it failed. `debugfs -f`
+/// exits 0 regardless; a failed command is reported only on stderr, after the
+/// version banner.
+fn run_debugfs_batch_checked(image_path: &Path, commands: &[String]) -> Result<(), String> {
+    let command_path = temporary_injection_path(image_path);
+    let mut contents = commands.join("\n");
+    contents.push('\n');
+    fs::write(&command_path, contents)
+        .map_err(|e| format!("write {}: {e}", command_path.display()))?;
+    let output = e2fs_command("debugfs").and_then(|mut command| {
+        command
+            .arg("-w")
+            .arg("-f")
+            .arg(&command_path)
+            .arg(image_path)
+            .output()
+            .map_err(|error| format!("run debugfs: {error}"))
+    });
+    let _ = fs::remove_file(&command_path);
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failures: Vec<&str> = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("debugfs "))
+        .collect();
+    if output.status.success() && failures.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "debugfs batch failed for {} with status {}: {}",
+        image_path.display(),
+        output.status,
+        failures.join("; ")
+    ))
+}
+
+const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
+const EXT4_SUPERBLOCK_SIZE: usize = 1024;
+const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x80;
+/// ext4 block sizes run from 1 KiB (`s_log_block_size` 0) to 64 KiB (6).
+const EXT4_MAX_LOG_BLOCK_SIZE: u32 = 6;
+
+/// Read the size of the ext4 filesystem in `image_path` from its superblock.
+///
+/// This is the filesystem's own size, which can be smaller than the image file
+/// once the file has been grown and before the filesystem is resized to fill it.
+pub fn ext4_filesystem_size_bytes(image_path: &Path) -> Result<u64, String> {
+    let mut file =
+        File::open(image_path).map_err(|e| format!("open {}: {e}", image_path.display()))?;
+    file.seek(SeekFrom::Start(EXT4_SUPERBLOCK_OFFSET))
+        .map_err(|e| format!("seek {}: {e}", image_path.display()))?;
+    let mut superblock = [0_u8; EXT4_SUPERBLOCK_SIZE];
+    file.read_exact(&mut superblock).map_err(|e| {
+        format!(
+            "{} is too short to hold an ext4 superblock: {e}",
+            image_path.display()
+        )
+    })?;
+
+    let le_u16 = |offset: usize| u16::from_le_bytes([superblock[offset], superblock[offset + 1]]);
+    let le_u32 = |offset: usize| {
+        u32::from_le_bytes([
+            superblock[offset],
+            superblock[offset + 1],
+            superblock[offset + 2],
+            superblock[offset + 3],
+        ])
+    };
+
+    if le_u16(0x38) != EXT4_SUPER_MAGIC {
+        return Err(format!(
+            "{} is not an ext4 filesystem",
+            image_path.display()
+        ));
+    }
+    let log_block_size = le_u32(0x18);
+    if log_block_size > EXT4_MAX_LOG_BLOCK_SIZE {
+        return Err(format!(
+            "{} has an invalid ext4 block size (s_log_block_size {log_block_size})",
+            image_path.display()
+        ));
+    }
+    let block_size = 1024_u64 << log_block_size;
+    let mut block_count = u64::from(le_u32(0x04));
+    if le_u32(0x60) & EXT4_FEATURE_INCOMPAT_64BIT != 0 {
+        block_count |= u64::from(le_u32(0x150)) << 32;
+    }
+    block_count.checked_mul(block_size).ok_or_else(|| {
+        format!(
+            "{} has an ext4 size that overflows ({block_count} blocks of {block_size} bytes)",
+            image_path.display()
+        )
+    })
+}
+
 /// Replay the ext4 journal and repair automatically correctable filesystem
 /// state before the driver mutates a preserved guest disk offline.
 pub fn recover_rootfs_image(image_path: &Path) -> Result<(), String> {
@@ -1309,6 +1452,97 @@ mod tests {
     }
 
     #[test]
+    fn ext4_filesystem_size_matches_a_formatted_image_and_survives_growing_the_file() {
+        if e2fs_command("mke2fs").is_err() {
+            return;
+        }
+
+        let dir = unique_temp_dir();
+        let source = dir.join("source");
+        let image = dir.join("overlay.ext4");
+        fs::create_dir_all(source.join("upper")).expect("create source upperdir");
+        create_ext4_image_from_dir_with_size(&source, &image, 64 * 1024 * 1024)
+            .expect("create ext4 image");
+
+        assert_eq!(
+            ext4_filesystem_size_bytes(&image).unwrap(),
+            64 * 1024 * 1024
+        );
+
+        // Growing the file leaves the filesystem's own size alone.
+        File::options()
+            .write(true)
+            .open(&image)
+            .unwrap()
+            .set_len(128 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            ext4_filesystem_size_bytes(&image).unwrap(),
+            64 * 1024 * 1024
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_superblock(path: &Path, edit: impl FnOnce(&mut [u8; 1024])) {
+        let mut superblock = [0_u8; 1024];
+        superblock[0x38..0x3a].copy_from_slice(&0xEF53_u16.to_le_bytes());
+        edit(&mut superblock);
+        let mut bytes = vec![0_u8; 1024];
+        bytes.extend_from_slice(&superblock);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn ext4_filesystem_size_reads_the_high_block_count_only_for_64bit_filesystems() {
+        let dir = unique_temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("disk.ext4");
+        let with_high_word = |superblock: &mut [u8; 1024]| {
+            superblock[0x04..0x08].copy_from_slice(&5_u32.to_le_bytes());
+            superblock[0x18..0x1c].copy_from_slice(&2_u32.to_le_bytes());
+            superblock[0x150..0x154].copy_from_slice(&1_u32.to_le_bytes());
+        };
+
+        write_superblock(&image, with_high_word);
+        assert_eq!(ext4_filesystem_size_bytes(&image).unwrap(), 5 * 4096);
+
+        write_superblock(&image, |superblock| {
+            with_high_word(superblock);
+            superblock[0x60..0x64].copy_from_slice(&0x80_u32.to_le_bytes());
+        });
+        assert_eq!(
+            ext4_filesystem_size_bytes(&image).unwrap(),
+            ((1_u64 << 32) + 5) * 4096
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext4_filesystem_size_rejects_images_that_are_not_ext4() {
+        let dir = unique_temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("disk.ext4");
+
+        fs::write(&image, b"short").unwrap();
+        let error = ext4_filesystem_size_bytes(&image).unwrap_err();
+        assert!(error.contains("too short"), "{error}");
+
+        fs::write(&image, vec![0_u8; 4096]).unwrap();
+        let error = ext4_filesystem_size_bytes(&image).unwrap_err();
+        assert!(error.contains("not an ext4 filesystem"), "{error}");
+
+        write_superblock(&image, |superblock| {
+            superblock[0x18..0x1c].copy_from_slice(&7_u32.to_le_bytes());
+        });
+        let error = ext4_filesystem_size_bytes(&image).unwrap_err();
+        assert!(error.contains("invalid ext4 block size"), "{error}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ext4_image_has_directory_distinguishes_directories_files_and_missing_paths() {
         if e2fs_command("debugfs").is_err() {
             return;
@@ -1330,6 +1564,66 @@ mod tests {
         let not_ext4 = dir.join("not-ext4.img");
         fs::write(&not_ext4, vec![0_u8; 64 * 1024]).expect("write non-ext4 image");
         assert!(ext4_image_has_directory(&not_ext4, "/image-rootfs").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn debugfs_cat(image: &Path, guest_path: &str) -> String {
+        let output = e2fs_command("debugfs")
+            .expect("debugfs")
+            .arg("-R")
+            .arg(format!("cat \"{guest_path}\""))
+            .arg(image)
+            .output()
+            .expect("run debugfs");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn write_rootfs_image_tree_creates_ancestors_directories_and_files() {
+        if e2fs_command("debugfs").is_err() {
+            return;
+        }
+
+        let dir = unique_temp_dir();
+        let source = dir.join("source");
+        let image = dir.join("overlay.ext4");
+        fs::create_dir_all(source.join("upper")).expect("create upperdir");
+        create_ext4_image_from_dir_with_size(&source, &image, 64 * 1024 * 1024)
+            .expect("create ext4 image");
+        let host = dir.join("host file.txt");
+        fs::write(&host, "provisioned\n").expect("write host file");
+
+        write_rootfs_image_tree(
+            &image,
+            "/upper/.stage/gen",
+            &[
+                ("0".to_string(), Some(host.clone())),
+                ("1".to_string(), None),
+                ("1/sub dir".to_string(), None),
+                ("1/sub dir/f".to_string(), Some(host)),
+            ],
+        )
+        .expect("write tree");
+
+        assert!(ext4_image_has_directory(&image, "/upper/.stage/gen/1/sub dir").unwrap());
+        assert_eq!(debugfs_cat(&image, "/upper/.stage/gen/0"), "provisioned\n");
+        assert_eq!(
+            debugfs_cat(&image, "/upper/.stage/gen/1/sub dir/f"),
+            "provisioned\n"
+        );
+
+        // A second generation beside the first reuses the existing ancestors.
+        write_rootfs_image_tree(&image, "/upper/.stage/gen2", &[]).expect("second generation");
+        // The same generation twice, or a missing host file, is an error.
+        assert!(write_rootfs_image_tree(&image, "/upper/.stage/gen", &[]).is_err());
+        let error = write_rootfs_image_tree(
+            &image,
+            "/upper/.stage/gen3",
+            &[("0".to_string(), Some(dir.join("missing")))],
+        )
+        .unwrap_err();
+        assert!(error.contains("debugfs batch failed"), "{error}");
 
         let _ = fs::remove_dir_all(&dir);
     }
