@@ -741,7 +741,9 @@ async fn prepared_registry_image_records_config_env_before_building_the_disk() {
         serde_json::from_slice(&fs::read(entries[0].join(IMAGE_CACHE_ENV_FILE)).unwrap()).unwrap();
     assert_eq!(recorded, IMAGE_ENV, "{identity}");
     assert_eq!(
-        crate::image_workdir::read_cached(&entries[0]).unwrap().as_deref(),
+        crate::image_workdir::read_cached(&entries[0])
+            .unwrap()
+            .as_deref(),
         Some(IMAGE_WORKDIR),
         "{identity}"
     );

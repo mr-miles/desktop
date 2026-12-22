@@ -319,7 +319,10 @@ mod tests {
         assert!(!LocalImageSourceConfig::default().strict);
         assert!(!LocalImageSourceConfig::parse("auto", None).unwrap().strict);
         let config: LocalImageSourceConfig = serde_json::from_str("{}").unwrap();
-        assert!(!config.strict, "a worker request without the field is not strict");
+        assert!(
+            !config.strict,
+            "a worker request without the field is not strict"
+        );
         assert!(LocalImageSourceConfig::default().with_strict(true).strict);
     }
 
@@ -337,7 +340,11 @@ mod tests {
         // Otherwise the engine is asked first and the registry is the fallback,
         // whatever the name.
         for name in ["ghcr.io/org/app:1", "app:latest", "localhost/app"] {
-            assert_eq!(lenient.route(name), ImageRoute::EngineThenRegistry, "{name}");
+            assert_eq!(
+                lenient.route(name),
+                ImageRoute::EngineThenRegistry,
+                "{name}"
+            );
         }
     }
 

@@ -278,7 +278,11 @@ mod tests {
             ("/", None),
             ("///", None),
         ] {
-            assert_eq!(normalize_working_dir(raw).unwrap().as_deref(), expected, "{raw:?}");
+            assert_eq!(
+                normalize_working_dir(raw).unwrap().as_deref(),
+                expected,
+                "{raw:?}"
+            );
         }
     }
 
@@ -311,7 +315,10 @@ mod tests {
 
     #[test]
     fn the_operators_default_must_be_a_directory_below_root() {
-        assert_eq!(validate_default_working_dir("/sandbox/").unwrap(), "/sandbox");
+        assert_eq!(
+            validate_default_working_dir("/sandbox/").unwrap(),
+            "/sandbox"
+        );
         assert!(validate_default_working_dir("/").is_err());
         assert!(validate_default_working_dir("").is_err());
         assert!(validate_default_working_dir("sandbox").is_err());
@@ -319,7 +326,8 @@ mod tests {
 
     #[test]
     fn the_workdir_comes_from_an_oci_image_configuration() {
-        let blob = br#"{"architecture":"amd64","config":{"Env":["A=b"],"WorkingDir":"/go/src/app/"}}"#;
+        let blob =
+            br#"{"architecture":"amd64","config":{"Env":["A=b"],"WorkingDir":"/go/src/app/"}}"#;
         assert_eq!(
             oci_config_working_dir(blob).unwrap().as_deref(),
             Some("/go/src/app")
@@ -378,7 +386,11 @@ mod tests {
     #[test]
     fn a_cache_entry_remembers_its_workdir() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_cached(dir.path()).unwrap(), None, "no record, no workdir");
+        assert_eq!(
+            read_cached(dir.path()).unwrap(),
+            None,
+            "no record, no workdir"
+        );
 
         write_cached(dir.path(), Some("/go/src/app")).unwrap();
         assert_eq!(
@@ -441,7 +453,11 @@ mod tests {
     fn the_dropin_creates_the_workdir_for_the_sandbox_account() {
         let root = guest_root();
         let output = run_dropin(root.path(), "/srv/app/work", None);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         let created = root.path().join("srv/app/work");
         let meta = fs::metadata(&created).unwrap();
@@ -457,7 +473,11 @@ mod tests {
         fs::create_dir_all(root.path().join("app")).unwrap();
         fs::write(root.path().join("app/main.py"), "print(1)").unwrap();
         let output = run_dropin(root.path(), "/app", None);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
             fs::read_to_string(root.path().join("app/main.py")).unwrap(),
             "print(1)"
@@ -495,7 +515,11 @@ mod tests {
         )
         .unwrap();
         let output = run_dropin(root.path(), "/app", None);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(passwd_home(root.path()), "/home/sandbox");
     }
 
@@ -505,7 +529,11 @@ mod tests {
         // The guest's init leaves an empty /sandbox behind.
         fs::create_dir_all(root.path().join("sandbox")).unwrap();
         let output = run_dropin(root.path(), "/app", Some("/sandbox"));
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
             fs::read_link(root.path().join("sandbox")).unwrap(),
             Path::new("/app")
@@ -520,7 +548,12 @@ mod tests {
         let output = run_dropin(root.path(), "/app", Some("/sandbox"));
         assert!(output.status.success(), "a refused link is only a warning");
         assert!(root.path().join("sandbox/keep").exists());
-        assert!(!fs::symlink_metadata(root.path().join("sandbox")).unwrap().file_type().is_symlink());
+        assert!(
+            !fs::symlink_metadata(root.path().join("sandbox"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]
@@ -529,6 +562,10 @@ mod tests {
         let marker = root.path().join("pwned");
         let hostile = format!("/a'; touch {}; echo '", marker.display());
         let output = run_dropin(root.path(), &hostile, None);
-        assert!(!marker.exists(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            !marker.exists(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

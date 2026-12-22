@@ -20,7 +20,10 @@ fn args(extra: &[&str]) -> Args {
 #[test]
 fn the_command_line_names_the_vm_launcher() {
     let parsed = args(&["--launcher-bin", "/bin/launcher"]);
-    assert_eq!(parsed.launcher_bin.as_deref(), Some(Path::new("/bin/launcher")));
+    assert_eq!(
+        parsed.launcher_bin.as_deref(),
+        Some(Path::new("/bin/launcher"))
+    );
     assert_eq!(args(&[]).launcher_bin, None, "the driver launches itself");
 }
 
@@ -45,7 +48,10 @@ fn the_driver_is_configured_from_the_command_line() {
 
     assert_eq!(config.grpc_endpoint, "https://gateway.example:8080");
     assert_eq!(config.state_dir, PathBuf::from("/var/lib/vm-driver"));
-    assert_eq!(config.launcher_bin.as_deref(), Some(Path::new("/bin/launcher")));
+    assert_eq!(
+        config.launcher_bin.as_deref(),
+        Some(Path::new("/bin/launcher"))
+    );
     assert_eq!(
         (config.vcpus, config.mem_mib, config.overlay_disk_mib),
         (4, 4096, 8192)
@@ -68,7 +74,10 @@ fn the_proxy_flags_reach_the_driver_configuration() {
         config.upstream_proxy.https_proxy.as_deref(),
         Some("http://proxy.corp.com:8080")
     );
-    assert_eq!(config.upstream_proxy.no_proxy.as_deref(), Some("10.0.0.0/8"));
+    assert_eq!(
+        config.upstream_proxy.no_proxy.as_deref(),
+        Some("10.0.0.0/8")
+    );
 }
 
 #[test]
@@ -80,9 +89,14 @@ fn a_driver_cannot_be_configured_without_a_gateway_endpoint() {
 #[test]
 fn the_gateways_socket_needs_a_peer_to_check() {
     assert_eq!(
-        args(&["--bind-socket", "/run/driver.sock", "--expected-peer-pid", "42"])
-            .listen_mode()
-            .unwrap(),
+        args(&[
+            "--bind-socket",
+            "/run/driver.sock",
+            "--expected-peer-pid",
+            "42"
+        ])
+        .listen_mode()
+        .unwrap(),
         ListenMode::Unix {
             socket_path: PathBuf::from("/run/driver.sock"),
             expected_peer_pid: Some(42),
@@ -107,17 +121,25 @@ fn the_gateways_socket_needs_a_peer_to_check() {
 fn unauthenticated_tcp_is_for_local_development_only() {
     assert!(args(&[]).listen_mode().is_err(), "a listener is required");
     assert!(
-        args(&["--bind-address", "127.0.0.1:9000"]).listen_mode().is_err(),
+        args(&["--bind-address", "127.0.0.1:9000"])
+            .listen_mode()
+            .is_err(),
         "an address alone is not enough"
     );
     assert_eq!(
-        args(&["--allow-unauthenticated-tcp", "--bind-address", "127.0.0.1:9000"])
-            .listen_mode()
-            .unwrap(),
+        args(&[
+            "--allow-unauthenticated-tcp",
+            "--bind-address",
+            "127.0.0.1:9000"
+        ])
+        .listen_mode()
+        .unwrap(),
         ListenMode::Tcp("127.0.0.1:9000".parse().unwrap())
     );
     assert!(
-        args(&["--allow-unauthenticated-tcp"]).listen_mode().is_err(),
+        args(&["--allow-unauthenticated-tcp"])
+            .listen_mode()
+            .is_err(),
         "the address is required with it"
     );
 }
@@ -131,9 +153,7 @@ async fn an_ordinary_run_is_not_an_internal_worker_run() {
         "the driver serves; it does not run a worker job"
     );
     assert!(!args(&[]).is_internal_worker());
-    assert!(
-        args(&["--internal-prepare-image", "/tmp/request.json"]).is_internal_worker()
-    );
+    assert!(args(&["--internal-prepare-image", "/tmp/request.json"]).is_internal_worker());
 }
 
 #[test]

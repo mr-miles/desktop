@@ -27,6 +27,8 @@ pub mod gpu;
 #[cfg(feature = "compute-driver")]
 mod image_cache_gc;
 #[cfg(feature = "compute-driver")]
+pub mod image_workdir;
+#[cfg(feature = "compute-driver")]
 pub mod internal_worker;
 #[cfg(feature = "compute-driver")]
 mod isolation;
@@ -36,8 +38,6 @@ mod layer_applier;
 pub mod lifecycle;
 #[cfg(feature = "compute-driver")]
 pub mod local_images;
-#[cfg(feature = "compute-driver")]
-pub mod image_workdir;
 #[cfg(feature = "compute-driver")]
 pub mod otel_tracing;
 #[cfg(feature = "compute-driver")]

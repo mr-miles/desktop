@@ -15,9 +15,9 @@ mod registry_cache_tests;
 
 use crate::gpu::{GpuInventory, allocate_vsock_cid};
 
+use crate::image_cache_gc;
 use crate::isolation::VmBoundarySpec;
 use crate::layer_applier::BootstrapExtractionBudget;
-use crate::image_cache_gc;
 use crate::lifecycle::{
     BackendFeature, GuestInitDropin, LaunchAbortReason, LaunchPlan, LifecycleExtensionRegistry,
     RestoreContext, extension_state_dir,
@@ -514,8 +514,10 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("supervisor_gateway_name", &self.supervisor_gateway_name)
             .field("state_dir", &self.state_dir)
             .field("default_workdir", &self.default_workdir)
-
-            .field("image_cache_max_idle_hours", &self.image_cache_max_idle_hours)
+            .field(
+                "image_cache_max_idle_hours",
+                &self.image_cache_max_idle_hours,
+            )
             .field("launcher_bin", &self.launcher_bin)
             .field("local_image_source", &self.local_image_source)
             .field("default_image", &self.default_image)
@@ -1355,8 +1357,9 @@ impl VmDriver {
         config.validate_sandbox_identity()?;
         config.validate_runtime_security_config()?;
         config.validate_bootstrap_image_config()?;
-        config.default_workdir = crate::image_workdir::validate_default_working_dir(&config.default_workdir)
-            .map_err(|err| format!("invalid default_workdir: {err}"))?;
+        config.default_workdir =
+            crate::image_workdir::validate_default_working_dir(&config.default_workdir)
+                .map_err(|err| format!("invalid default_workdir: {err}"))?;
         config.sandbox_storage.validate(config.overlay_disk_mib)?;
         config.validate_rootfs_tar_config()?;
         if config.grpc_endpoint.trim().is_empty() {
@@ -2880,7 +2883,8 @@ impl VmDriver {
             self.release_gpu(&record_id);
         }
 
-        self.note_image_use(ImageUse::Sandbox(state_dir.clone())).await;
+        self.note_image_use(ImageUse::Sandbox(state_dir.clone()))
+            .await;
         remove_sandbox_state_dir(&self.config.state_dir, &state_dir).await?;
         remove_sandbox_socket_dir(&self.socket_root_fd, &record_id);
 
@@ -3403,15 +3407,13 @@ impl VmDriver {
             // Which bootstrap disks are this build's depends on the guest
             // sandbox binary. Without it nothing can be told apart, so remove
             // nothing.
-            let sandbox_binary =
-                match load_sandbox_binary(config.sandbox_runtime_path.as_deref())
-                {
-                    Ok(binary) => binary,
-                    Err(error) => {
-                        warn!(%error, "vm driver: image cache cleanup skipped");
-                        return;
-                    }
-                };
+            let sandbox_binary = match load_sandbox_binary(config.sandbox_runtime_path.as_deref()) {
+                Ok(binary) => binary,
+                Err(error) => {
+                    warn!(%error, "vm driver: image cache cleanup skipped");
+                    return;
+                }
+            };
             let current_prefixes = current_image_cache_prefixes(&config, &sandbox_binary);
             // Image preparation workers publish entries under this lock.
             let _cache_lock = match preparation::cache_lock(&cache_root) {
@@ -4552,10 +4554,11 @@ impl VmDriver {
                 let config = inspect.config.unwrap_or_default();
                 // The image is untrusted: a working directory the guest could
                 // not use counts as none.
-                let working_dir = config
-                    .working_dir
-                    .as_deref()
-                    .and_then(|raw| crate::image_workdir::normalize_working_dir(raw).ok().flatten());
+                let working_dir = config.working_dir.as_deref().and_then(|raw| {
+                    crate::image_workdir::normalize_working_dir(raw)
+                        .ok()
+                        .flatten()
+                });
                 Ok(Some(LocalContainerImage {
                     engine,
                     identity: image_identity,
@@ -4587,7 +4590,10 @@ impl VmDriver {
     /// routes images by name (`strict`). Such a name comes only from the
     /// configured local engine, so a missing image is an error, never a registry
     /// pull.
-    async fn resolve_engine_only_image(&self, image_ref: &str) -> Result<LocalContainerImage, Status> {
+    async fn resolve_engine_only_image(
+        &self,
+        image_ref: &str,
+    ) -> Result<LocalContainerImage, Status> {
         let qualified = crate::local_images::docker_hub_name(image_ref);
         let source = &self.config.local_image_source;
         if source.mode == crate::local_images::LocalImageSourceMode::Off {
@@ -4653,10 +4659,11 @@ impl VmDriver {
         let config = inspect.config.unwrap_or_default();
         // The image is untrusted: a working directory the guest could not use
         // counts as none.
-        let working_dir = config
-            .working_dir
-            .as_deref()
-            .and_then(|raw| crate::image_workdir::normalize_working_dir(raw).ok().flatten());
+        let working_dir = config.working_dir.as_deref().and_then(|raw| {
+            crate::image_workdir::normalize_working_dir(raw)
+                .ok()
+                .flatten()
+        });
         Ok(LocalContainerImage {
             engine,
             identity: image_identity,
@@ -4829,7 +4836,8 @@ impl VmDriver {
             return Err(err);
         }
         if let Err(err) =
-            write_cached_image_runtime(&self.config.state_dir, &cache_identity, &local.runtime()).await
+            write_cached_image_runtime(&self.config.state_dir, &cache_identity, &local.runtime())
+                .await
         {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
@@ -5531,7 +5539,8 @@ impl VmDriver {
         }
 
         if let Err(err) =
-            write_cached_image_runtime(&self.config.state_dir, image_identity, &local.runtime()).await
+            write_cached_image_runtime(&self.config.state_dir, image_identity, &local.runtime())
+                .await
         {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
@@ -8090,9 +8099,8 @@ async fn read_registry_image_config(
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|err| Status::internal(format!("read OCI config blob failed: {err}")))?;
-    let invalid = |err: String| {
-        Status::failed_precondition(format!("vm sandbox image '{image_ref}': {err}"))
-    };
+    let invalid =
+        |err: String| Status::failed_precondition(format!("vm sandbox image '{image_ref}': {err}"));
     Ok(ImageRuntime {
         env: oci_image_config_env(&bytes).map_err(invalid)?,
         working_dir: crate::image_workdir::oci_config_working_dir(&bytes).map_err(invalid)?,
@@ -8107,15 +8115,21 @@ async fn write_cached_image_runtime(
     runtime: &ImageRuntime,
 ) -> Result<(), Status> {
     write_cached_image_env(root, image_identity, &runtime.env).await?;
-    crate::image_workdir::write_cached(&image_cache_dir(root, image_identity), runtime.working_dir.as_deref())
-        .map_err(|err| Status::internal(format!("store image working directory: {err}")))
+    crate::image_workdir::write_cached(
+        &image_cache_dir(root, image_identity),
+        runtime.working_dir.as_deref(),
+    )
+    .map_err(|err| Status::internal(format!("store image working directory: {err}")))
 }
 
 /// The `WorkingDir` recorded for a cache entry; none for a rootfs archive or
 /// an image that declares none.
 fn read_cached_image_workdir(root: &Path, image_identity: &str) -> Result<Option<String>, Status> {
-    crate::image_workdir::read_cached(&image_cache_dir(root, image_identity))
-        .map_err(|err| Status::internal(format!("cached image working directory is unreadable: {err}")))
+    crate::image_workdir::read_cached(&image_cache_dir(root, image_identity)).map_err(|err| {
+        Status::internal(format!(
+            "cached image working directory is unreadable: {err}"
+        ))
+    })
 }
 
 fn oci_layout_blobs_dir(layout_dir: &Path) -> PathBuf {
@@ -8216,10 +8230,7 @@ fn configured_sandbox_identity(config: &VmDriverConfig) -> Option<(u32, u32)> {
 
 fn prepared_image_cache_identity(image_identity: &str, config: &VmDriverConfig) -> String {
     let image_identity = compute_bytes_sha256_hex(image_identity.as_bytes());
-    format!(
-        "{}{image_identity}",
-        prepared_image_cache_prefix(config)
-    )
+    format!("{}{image_identity}", prepared_image_cache_prefix(config))
 }
 
 /// What every prepared-image cache identity of this driver build starts with:

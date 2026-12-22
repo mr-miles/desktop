@@ -328,7 +328,11 @@ pub struct Args {
     /// Hours an unused image cache entry of this driver build is kept before
     /// it is removed; entries of other builds that no sandbox uses go at once.
     /// 0 removes nothing.
-    #[arg(long, env = "OPENSHELL_VM_IMAGE_CACHE_MAX_IDLE_HOURS", default_value_t = 0)]
+    #[arg(
+        long,
+        env = "OPENSHELL_VM_IMAGE_CACHE_MAX_IDLE_HOURS",
+        default_value_t = 0
+    )]
     image_cache_max_idle_hours: u64,
 
     /// Largest overlay disk a sandbox may request with
@@ -416,9 +420,7 @@ impl Args {
                 no_proxy: self.upstream_no_proxy.clone(),
                 proxy_auth_file: self.upstream_proxy_auth_file.clone(),
                 proxy_auth_allow_insecure: self.upstream_proxy_auth_allow_insecure.then_some(true),
-                proxy_connect_by_hostname: self
-                    .upstream_proxy_connect_by_hostname
-                    .then_some(true),
+                proxy_connect_by_hostname: self.upstream_proxy_connect_by_hostname.then_some(true),
             },
             proxy_ca_bundle: self.upstream_proxy_ca_bundle.clone(),
             ipv6_egress: openshell_core::SupervisorIpv6EgressConfig {
@@ -563,10 +565,13 @@ pub async fn run(args: Args) -> Result<()> {
     let host_supervisor = openshell_driver_vm::driver::require_host_supervisor_from_env()
         .map_err(|err| miette::miette!("{err}"))?;
 
-    let driver = VmDriver::new(args.driver_config().map_err(|err| miette::miette!("{err}"))?)
-        .await
-        .map_err(|err| miette::miette!("{err}"))?
-        .with_host_supervisor_command(host_supervisor, Vec::new());
+    let driver = VmDriver::new(
+        args.driver_config()
+            .map_err(|err| miette::miette!("{err}"))?,
+    )
+    .await
+    .map_err(|err| miette::miette!("{err}"))?
+    .with_host_supervisor_command(host_supervisor, Vec::new());
 
     let socket_cleanup = driver.clone();
     let result = match listen_mode {
@@ -604,7 +609,6 @@ pub async fn run(args: Args) -> Result<()> {
     socket_cleanup.remove_socket_root();
     result
 }
-
 
 fn build_vm_launch_config(args: &Args) -> std::result::Result<VmLaunchConfig, String> {
     let root_disk = args
@@ -808,7 +812,9 @@ mod tests {
     #[test]
     fn listen_mode_rejects_default_tcp() {
         let args = Args::parse_from(["openshell-driver-vm"]);
-        let err = args.listen_mode().expect_err("default TCP should be disabled");
+        let err = args
+            .listen_mode()
+            .expect_err("default TCP should be disabled");
         assert!(err.contains("--bind-socket is required"));
     }
 
@@ -852,16 +858,18 @@ mod tests {
     #[test]
     fn listen_mode_rejects_bind_address_without_tcp_opt_in() {
         let args = Args::parse_from(["openshell-driver-vm", "--bind-address", "127.0.0.1:50061"]);
-        let err =
-            args.listen_mode().expect_err("TCP bind should require explicit opt-in");
+        let err = args
+            .listen_mode()
+            .expect_err("TCP bind should require explicit opt-in");
         assert!(err.contains("--allow-unauthenticated-tcp"));
     }
 
     #[test]
     fn listen_mode_requires_bind_address_with_tcp_opt_in() {
         let args = Args::parse_from(["openshell-driver-vm", "--allow-unauthenticated-tcp"]);
-        let err =
-            args.listen_mode().expect_err("TCP opt-in should require an address");
+        let err = args
+            .listen_mode()
+            .expect_err("TCP opt-in should require an address");
         assert!(err.contains("--bind-address is required"));
     }
 
@@ -886,7 +894,8 @@ mod tests {
             "--bind-socket",
             "/tmp/compute-driver.sock",
         ]);
-        let err = args.listen_mode()
+        let err = args
+            .listen_mode()
             .expect_err("UDS should require gateway peer pid by default");
         assert!(err.contains("--expected-peer-pid is required"));
     }
