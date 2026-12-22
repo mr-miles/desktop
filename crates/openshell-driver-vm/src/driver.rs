@@ -14359,6 +14359,130 @@ while :; do sleep 0.05; done"#,
         );
     }
 
+    fn sandbox_with_limits(cpu_limit: &str, memory_limit: &str) -> Sandbox {
+        use openshell_core::proto::compute::v1::DriverResourceRequirements;
+
+        Sandbox {
+            id: "sandbox-sized".to_string(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image: "example/image:latest".to_string(),
+                    resources: Some(DriverResourceRequirements {
+                        cpu_limit: cpu_limit.to_string(),
+                        memory_limit: memory_limit.to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn gpu_sandbox_with_limits(cpu_limit: &str, memory_limit: &str) -> Sandbox {
+        let mut sandbox = sandbox_with_limits(cpu_limit, memory_limit);
+        sandbox.spec.as_mut().unwrap().resource_requirements = Some(gpu_resources(None));
+        sandbox
+    }
+
+    /// The create-time error for these limits, which must be InvalidArgument.
+    fn create_error(driver: &VmDriver, sandbox: &Sandbox) -> String {
+        let err = driver
+            .validate_sandbox(sandbox)
+            .expect_err("the limits should be refused");
+        assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+        err.message().to_string()
+    }
+
+    #[test]
+    fn create_accepts_resource_limits_within_the_default_size() {
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        for (cpu, memory) in [
+            ("", ""),
+            ("1", ""),
+            ("2", "2Gi"),
+            ("2000m", "2048Mi"),
+            (" 1 ", " 512Mi "),
+            ("1.0", "256Mi"),
+            ("", "1G"),
+            ("", "1073741824"),
+        ] {
+            driver
+                .validate_sandbox(&sandbox_with_limits(cpu, memory))
+                .unwrap_or_else(|err| {
+                    panic!("cpu_limit {cpu:?}, memory_limit {memory:?}: {err:?}")
+                });
+        }
+    }
+
+    #[test]
+    fn create_refuses_a_cpu_limit_that_is_not_whole_vcpus() {
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        for cpu in ["1.5", "1500m", "0.5", "500m"] {
+            let message = create_error(&driver, &sandbox_with_limits(cpu, ""));
+            assert!(
+                message.contains("whole number of vCPUs"),
+                "{cpu}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_refuses_malformed_resource_limits() {
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        for cpu in ["0", "0m", "-1", "two", "2x", "m", ".", "1e3", "1.5m"] {
+            let message = create_error(&driver, &sandbox_with_limits(cpu, ""));
+            assert!(message.contains("cpu_limit"), "{cpu}: {message}");
+        }
+        for memory in ["0", "-1Gi", "1Gx", "Gi", "one", "1.5.0Gi", "1e9"] {
+            let message = create_error(&driver, &sandbox_with_limits("", memory));
+            assert!(message.contains("memory_limit"), "{memory}: {message}");
+        }
+    }
+
+    #[test]
+    fn create_refuses_limits_beyond_the_default_size_or_below_the_memory_floor() {
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        let message = create_error(&driver, &sandbox_with_limits("3", ""));
+        assert!(message.contains("1 to 2 vCPUs"), "{message}");
+        for memory in ["2049Mi", "4Gi", "255Mi"] {
+            let message = create_error(&driver, &sandbox_with_limits("", memory));
+            assert!(message.contains("256 to 2048 MiB"), "{memory}: {message}");
+        }
+    }
+
+    #[test]
+    fn create_bounds_gpu_sandbox_limits_by_the_gpu_default_size() {
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.gpu_enabled = true;
+        driver
+            .validate_sandbox(&gpu_sandbox_with_limits("8", "16Gi"))
+            .expect("the GPU default size should be accepted");
+        let message = create_error(&driver, &gpu_sandbox_with_limits("9", ""));
+        assert!(message.contains("1 to 8 vCPUs"), "{message}");
+        let message = create_error(&driver, &gpu_sandbox_with_limits("", "17Gi"));
+        assert!(message.contains("256 to 16384 MiB"), "{message}");
+    }
+
+    #[test]
+    fn gpu_launch_plan_keeps_its_size_through_backend_resolution() {
+        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        let bdf = Some("0000:01:00.0".to_string());
+        let mut plan = driver
+            .build_vm_launch_plan("sandbox-gpu", true, true, bdf.clone())
+            .expect("gpu plan should build");
+        // A GPU sandbox that asked for less than the GPU default size.
+        plan.vcpus = 4;
+        plan.mem_mib = 8192;
+        driver
+            .resolve_launch_plan_backend("sandbox-gpu", true, bdf, &mut plan)
+            .expect("gpu plan should resolve");
+
+        assert_eq!(plan.backend, VmBackend::Qemu);
+        assert_eq!((plan.vcpus, plan.mem_mib), (4, 8192));
+    }
+
     #[test]
     fn launch_plan_rejects_external_kernel_on_unsupported_backend() {
         let mut plan = LaunchPlan {
