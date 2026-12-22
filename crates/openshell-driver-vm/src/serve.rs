@@ -230,6 +230,7 @@ fn driver_config(
         supervisor_gateway_name: gateway.gateway_name.clone(),
         state_dir: settings.state_dir,
         launcher_bin: None,
+        local_image_source: openshell_driver_vm::local_images::LocalImageSourceConfig::default(),
         default_image: settings.default_image,
         bootstrap_image: settings.bootstrap_image,
         kernel_path: settings.kernel_path,

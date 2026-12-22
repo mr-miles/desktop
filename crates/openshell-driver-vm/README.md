@@ -275,3 +275,17 @@ openshell-driver-vm preflight                                                   
 ```
 
 `settings_from_table` in `src/settings.rs` is the only place the table is parsed and validated. `serve` exits 78 on an invalid table. A setting the table leaves unset still falls back to the driver's environment variable (for example `OPENSHELL_VM_UPSTREAM_PROXY`), as it did when the gateway passed flags. The sandbox runtime path has no environment override. A `false` or an empty list in the table counts as unset for `enable_bind_mounts`, `provider_spiffe_allow_guest_tcp` and `nat64_prefixes`, so the environment can still enable them; an environment `false` for the two proxy acknowledgements means unset. The table rejects `guest_tls_ca`, `gateway_port` and the admission keys, which the gateway supplies in `Configure`. The driver binds its socket and answers `GetLaunchInfo` at once, but `ComputeDriver` calls return `UNAVAILABLE` and no VM state is created until `Configure` succeeds. `preflight` validates the table and exits.
+
+## Local images
+
+By default the driver asks the local container engine for every image name and falls back to the registry, so a
+stale local copy can stand in for a registry image. With `--local-image-source-strict`
+(`OPENSHELL_VM_LOCAL_IMAGE_SOURCE_STRICT`) the name decides: one with a registry host (a first component with a `.` or
+a `:`, such as `ghcr.io/org/app` or `192.168.1.239:5000/app`) always comes from that registry and never probes an
+engine; one without (`app:latest`, `localhost/app`) comes only from the local engine, and is an error if it is missing
+there. There is no implicit Docker Hub.
+
+`--local-image-source` (`OPENSHELL_VM_LOCAL_IMAGE_SOURCE`: `auto`, `docker`, `podman` or `off`) and
+`--local-image-source-socket` (`OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET`, a path or `unix://` URL) choose the engine.
+With the defaults the driver connects as before (`DOCKER_HOST`, then Podman's socket). The launched mode does not take
+these settings.

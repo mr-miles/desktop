@@ -107,7 +107,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
-use tracing::{Instrument as _, info, warn};
+use tracing::{Instrument as _, debug, info, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use url::{Host, Url};
 
@@ -357,6 +357,9 @@ pub struct VmDriverConfig {
     pub supervisor_gateway_name: Option<String>,
     pub state_dir: PathBuf,
     pub launcher_bin: Option<PathBuf>,
+    /// Where sandbox images come from; see [`crate::local_images`].
+    #[serde(default)]
+    pub local_image_source: crate::local_images::LocalImageSourceConfig,
     pub default_image: String,
     pub bootstrap_image: String,
     pub kernel_path: Option<PathBuf>,
@@ -448,6 +451,7 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("supervisor_gateway_name", &self.supervisor_gateway_name)
             .field("state_dir", &self.state_dir)
             .field("launcher_bin", &self.launcher_bin)
+            .field("local_image_source", &self.local_image_source)
             .field("default_image", &self.default_image)
             .field("bootstrap_image", &self.bootstrap_image)
             .field("kernel_path", &self.kernel_path)
@@ -528,6 +532,7 @@ impl Default for VmDriverConfig {
                 openshell_core::resource_admission::ResourceAdmissionConfig::default(),
             state_dir: PathBuf::from("target/openshell-vm-driver"),
             launcher_bin: None,
+            local_image_source: crate::local_images::LocalImageSourceConfig::default(),
             default_image: String::new(),
             bootstrap_image: String::new(),
             kernel_path: None,
@@ -4020,8 +4025,30 @@ impl VmDriver {
         &self,
         image_ref: &str,
     ) -> Result<Option<(Docker, String)>, Status> {
+        match self.config.local_image_source.route(image_ref) {
+            crate::local_images::ImageRoute::RegistryOnly => {
+                debug!(
+                    image_ref = %image_ref,
+                    "vm driver: image names a registry host, skipping the local engine"
+                );
+                return Ok(None);
+            }
+            crate::local_images::ImageRoute::EngineOnly => {
+                return self.resolve_engine_only_image(image_ref).await.map(Some);
+            }
+            crate::local_images::ImageRoute::EngineThenRegistry => {}
+        }
         let required_local_image = is_openshell_local_build_image_ref(image_ref);
-        let engine = match connect_local_container_engine().await {
+        let source = &self.config.local_image_source;
+        let engine = match if source.mode == crate::local_images::LocalImageSourceMode::Auto
+            && source.socket.is_none()
+        {
+            connect_local_container_engine().await
+        } else {
+            connect_configured_container_engine(&source.socket_candidates())
+                .await
+                .map(|(engine, _)| engine)
+        } {
             Some(engine) => engine,
             None if required_local_image => {
                 return Err(Status::failed_precondition(format!(
@@ -4087,6 +4114,76 @@ impl VmDriver {
                 Ok(None)
             }
         }
+    }
+
+    /// Find a local image for a name that has no registry host when the driver
+    /// routes images by name (`strict`). Such a name comes only from the
+    /// configured local engine, so a missing image is an error, never a registry
+    /// pull.
+    async fn resolve_engine_only_image(&self, image_ref: &str) -> Result<(Docker, String), Status> {
+        let qualified = crate::local_images::docker_hub_name(image_ref);
+        let source = &self.config.local_image_source;
+        if source.mode == crate::local_images::LocalImageSourceMode::Off {
+            return Err(Status::failed_precondition(format!(
+                "sandbox image '{image_ref}' has no registry host and local images are off \
+                 ({}=off); use a full registry name such as '{qualified}'",
+                crate::local_images::LOCAL_IMAGE_SOURCE_ENV
+            )));
+        }
+        let candidates = source.socket_candidates();
+        let Some((engine, socket)) = connect_configured_container_engine(&candidates).await else {
+            let tried = candidates
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Status::failed_precondition(format!(
+                "sandbox image '{image_ref}' has no registry host, so it must come from a local \
+                 container engine, but none answered on {tried} ({}={}); start one, set {}, or \
+                 use a full registry name such as '{qualified}'",
+                crate::local_images::LOCAL_IMAGE_SOURCE_ENV,
+                source.mode.as_str(),
+                crate::local_images::LOCAL_IMAGE_SOURCE_SOCKET_ENV,
+            )));
+        };
+        let socket = socket.display();
+
+        let inspect = match engine.inspect_image(image_ref).await {
+            Ok(inspect) => inspect,
+            Err(err) if is_docker_not_found_error(&err) => {
+                return Err(Status::failed_precondition(format!(
+                    "sandbox image '{image_ref}' is not in the local container engine at {socket}; build or \
+                     pull it there, or use a full registry name such as '{qualified}'"
+                )));
+            }
+            Err(err) => {
+                return Err(Status::failed_precondition(format!(
+                    "failed to inspect sandbox image '{image_ref}' in the local container engine at {socket}: {err}"
+                )));
+            }
+        };
+        if let Some(message) = local_image_platform_mismatch(
+            image_ref,
+            inspect.os.as_deref(),
+            inspect.architecture.as_deref(),
+        ) {
+            return Err(Status::failed_precondition(message));
+        }
+        let image_identity = inspect
+            .id
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "local container image '{image_ref}' inspect response has no image ID"
+                ))
+            })?;
+        info!(
+            image_ref = %image_ref,
+            image_identity = %image_identity,
+            socket = %socket,
+            "vm driver: resolved image from local container engine"
+        );
+        Ok((engine, image_identity))
     }
 
     async fn ensure_cached_local_image_rootfs_image(
@@ -5982,6 +6079,38 @@ async fn connect_local_container_engine() -> Option<Docker> {
         return Some(docker);
     }
 
+    None
+}
+
+/// Connect to the first of `candidates` that answers, for a configured local
+/// image source. Podman serves the same Docker-compatible API, so both use one
+/// client.
+async fn connect_configured_container_engine(candidates: &[PathBuf]) -> Option<(Docker, PathBuf)> {
+    for socket in candidates {
+        if tokio::fs::metadata(socket).await.is_err() {
+            debug!(socket = %socket.display(), "vm driver: no local container engine socket");
+            continue;
+        }
+        let Some(path) = socket.to_str() else {
+            warn!(socket = %socket.display(), "vm driver: socket path is not UTF-8, skipping");
+            continue;
+        };
+        match Docker::connect_with_unix(path, 120, bollard::API_DEFAULT_VERSION) {
+            Ok(docker) => match docker.ping().await {
+                Ok(_) => return Some((docker, socket.clone())),
+                Err(err) => warn!(
+                    socket = %socket.display(),
+                    error = %err,
+                    "vm driver: local container engine socket did not answer"
+                ),
+            },
+            Err(err) => warn!(
+                socket = %socket.display(),
+                error = %err,
+                "vm driver: cannot connect to local container engine socket"
+            ),
+        }
+    }
     None
 }
 
