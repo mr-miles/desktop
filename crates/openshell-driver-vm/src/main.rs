@@ -296,6 +296,16 @@ struct Args {
 
     #[arg(long, hide = true)]
     vm_mount: Vec<String>,
+
+    /// Most virtual CPUs a sandbox may request with `cpu_limit`. Unset, a
+    /// sandbox may not ask for more than `--vcpus`.
+    #[arg(long, env = "OPENSHELL_VM_MAX_VCPUS")]
+    max_vcpus: Option<u8>,
+
+    /// Most memory, in MiB, a sandbox may request with `memory_limit`. Unset, a
+    /// sandbox may not ask for more than `--mem-mib`.
+    #[arg(long, env = "OPENSHELL_VM_MAX_MEM_MIB")]
+    max_mem_mib: Option<u32>,
 }
 
 #[tokio::main]
@@ -376,6 +386,8 @@ async fn main() -> Result<()> {
         krun_log_level: args.krun_log_level,
         vcpus: args.vcpus,
         mem_mib: args.mem_mib,
+        max_vcpus: args.max_vcpus,
+        max_mem_mib: args.max_mem_mib,
         overlay_disk_mib: args.overlay_disk_mib,
         guest_tls_ca: args.guest_tls_ca.clone(),
         guest_tls_cert: args.guest_tls_cert.clone(),

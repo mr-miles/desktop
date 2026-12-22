@@ -474,6 +474,14 @@ pub struct VmDriverConfig {
     pub krun_log_level: u32,
     pub vcpus: u8,
     pub mem_mib: u32,
+    /// Most virtual CPUs a sandbox may request with `cpu_limit`. Unset, a
+    /// sandbox may not ask for more than `vcpus`.
+    #[serde(default)]
+    pub max_vcpus: Option<u8>,
+    /// Most memory a sandbox may request with `memory_limit`. Unset, a
+    /// sandbox may not ask for more than `mem_mib`.
+    #[serde(default)]
+    pub max_mem_mib: Option<u32>,
     pub overlay_disk_mib: u64,
     pub guest_tls_ca: Option<PathBuf>,
     pub guest_tls_cert: Option<PathBuf>,
@@ -562,6 +570,8 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("krun_log_level", &self.krun_log_level)
             .field("vcpus", &self.vcpus)
             .field("mem_mib", &self.mem_mib)
+            .field("max_vcpus", &self.max_vcpus)
+            .field("max_mem_mib", &self.max_mem_mib)
             .field("overlay_disk_mib", &self.overlay_disk_mib)
             .field("guest_tls_ca", &self.guest_tls_ca)
             .field("guest_tls_cert", &self.guest_tls_cert)
@@ -639,6 +649,8 @@ impl Default for VmDriverConfig {
             krun_log_level: 1,
             vcpus: DEFAULT_VCPUS,
             mem_mib: DEFAULT_MEM_MIB,
+            max_vcpus: None,
+            max_mem_mib: None,
             overlay_disk_mib: DEFAULT_OVERLAY_DISK_MIB,
             guest_tls_ca: None,
             guest_tls_cert: None,
@@ -722,6 +734,27 @@ impl VmDriverConfig {
         Ok(())
     }
 
+    /// Check that no maximum is below the default size it raises.
+    pub fn validate_machine_config(&self) -> Result<(), String> {
+        if let Some(max) = self.max_vcpus
+            && max < self.vcpus
+        {
+            return Err(format!(
+                "max_vcpus {max} is smaller than the default vcpus {}",
+                self.vcpus
+            ));
+        }
+        if let Some(max) = self.max_mem_mib
+            && max < self.mem_mib
+        {
+            return Err(format!(
+                "max_mem_mib {max} MiB is smaller than the default mem_mib {} MiB",
+                self.mem_mib
+            ));
+        }
+        Ok(())
+    }
+
     /// The size of a VM whose sandbox sets no resource limits.
     pub(crate) fn default_machine(&self, is_gpu: bool) -> MachineSize {
         if is_gpu {
@@ -754,8 +787,16 @@ impl VmDriverConfig {
             )
         });
         Ok(MachineSize {
-            vcpus: vcpus_for_limit(cpu_limit, default.vcpus, default.vcpus)?,
-            mem_mib: mem_mib_for_limit(memory_limit, default.mem_mib, default.mem_mib)?,
+            vcpus: vcpus_for_limit(
+                cpu_limit,
+                default.vcpus,
+                self.max_vcpus.unwrap_or(default.vcpus),
+            )?,
+            mem_mib: mem_mib_for_limit(
+                memory_limit,
+                default.mem_mib,
+                self.max_mem_mib.unwrap_or(default.mem_mib),
+            )?,
         })
     }
 
@@ -1377,6 +1418,7 @@ impl VmDriver {
         config.validate_sandbox_identity()?;
         config.validate_runtime_security_config()?;
         config.validate_bootstrap_image_config()?;
+        config.validate_machine_config()?;
         config.validate_rootfs_tar_config()?;
         if config.grpc_endpoint.trim().is_empty() {
             return Err("openshell endpoint is required".to_string());
