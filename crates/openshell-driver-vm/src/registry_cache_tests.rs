@@ -212,6 +212,7 @@ fn driver(root: &Path) -> VmDriver {
         host_supervisor_command: None,
         registry: Arc::new(Mutex::new(HashMap::new())),
         image_cache_lock: Arc::new(Mutex::new(())),
+        image_cache_use: Arc::new(tokio::sync::RwLock::new(())),
         preparation_root: None,
         events: broadcast::channel(WATCH_BUFFER).0,
         gpu_inventory: None,

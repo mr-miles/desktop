@@ -324,6 +324,12 @@ pub struct Args {
     /// local engine is asked first for every name and the registry is the fallback.
     #[arg(long, env = "OPENSHELL_VM_LOCAL_IMAGE_SOURCE_STRICT")]
     local_image_source_strict: bool,
+
+    /// Hours an unused image cache entry of this driver build is kept before
+    /// it is removed; entries of other builds that no sandbox uses go at once.
+    /// 0 removes nothing.
+    #[arg(long, env = "OPENSHELL_VM_IMAGE_CACHE_MAX_IDLE_HOURS", default_value_t = 0)]
+    image_cache_max_idle_hours: u64,
 }
 
 impl Args {
@@ -350,6 +356,7 @@ impl Args {
             supervisor_otlp: self.otlp.supervisor_otlp(),
             supervisor_gateway_name: self.gateway_name.clone(),
             state_dir: self.state_dir.clone(),
+            image_cache_max_idle_hours: self.image_cache_max_idle_hours,
             default_workdir: self.default_workdir.clone(),
             launcher_bin: self.launcher_bin.clone(),
             local_image_source: openshell_driver_vm::local_images::LocalImageSourceConfig::parse(

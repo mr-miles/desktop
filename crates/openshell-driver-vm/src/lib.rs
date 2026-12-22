@@ -25,6 +25,8 @@ pub mod driver;
 #[cfg(feature = "compute-driver")]
 pub mod gpu;
 #[cfg(feature = "compute-driver")]
+mod image_cache_gc;
+#[cfg(feature = "compute-driver")]
 pub mod internal_worker;
 #[cfg(feature = "compute-driver")]
 mod isolation;

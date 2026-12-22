@@ -346,3 +346,18 @@ The next driver start restores and relaunches those sandboxes with their disks k
 `ProcessExited`. Sandboxes that were already stopped or failed keep their state. New launches are refused from the
 first call, and once every VM is down the watch streams end, so the RPC server can finish its own graceful shutdown.
 A second call does nothing.
+
+## Image cache cleanup
+
+The driver never deletes a prepared image: every driver build and every image a sandbox ever used stays under
+`<state_dir>/images/`. Each cache entry name carries the OpenShell version and, for bootstrap disks, the guest sandbox
+binary, so an upgrade leaves a full set of disks no later build reads.
+
+`--image-cache-max-idle-hours` (`OPENSHELL_VM_IMAGE_CACHE_MAX_IDLE_HOURS`, default 0, which removes nothing) turns on
+cleanup. When the driver starts, and after each sandbox start, stop or delete, it removes the entries that no sandbox
+references: those of other builds at once, and this build's once unused for that many hours. It keeps every entry a
+sandbox's `image-identity` names and the bootstrap disk it last resolved, and it never touches staging directories,
+preparations or overlay templates. A removal renames the entry first, so a half-deleted entry never looks like a cache
+hit, and a pass finishes removals a crash interrupted. A sandbox that is provisioning holds the cache shared, and cleanup
+runs after it. Cleanup is skipped, with a warning, while the sandbox binary at `sandbox_runtime_path` cannot be read,
+because this build's bootstrap disks cannot be told apart without it. The launched mode does not take the setting.
