@@ -393,3 +393,15 @@ starts, creates any missing parent directories of each target, copies the staged
 owner and mode, and removes the staging directory. Entries are provisioned on the sandbox's first launch; an entry with
 `refresh: true` is copied again on every start. If a previous launch staged files the guest never copied, every entry is
 staged again. The launched mode does not take the operator settings.
+
+## Sandbox CPU and memory limits
+
+A template's `cpu_limit` and `memory_limit` (`sandbox create --cpu` and `--memory`) size the VM. `cpu_limit` must be a
+whole number of CPUs (`2`, `2000m`), since a VM has whole vCPUs; `1.5` is refused rather than rounded past the limit.
+`memory_limit` takes a Kubernetes quantity (`8Gi`, `8192Mi`, `8G`, bytes), rounded down to whole MiB, from 256 MiB. An
+unset limit takes the default size (`vcpus` and `mem_mib`, or `gpu_vcpus` and `gpu_mem_mib` for a GPU sandbox).
+
+A sandbox may not ask for more than the default size unless the operator raises the most it may ask for:
+`--max-vcpus` (`OPENSHELL_VM_MAX_VCPUS`) and `--max-mem-mib` (`OPENSHELL_VM_MAX_MEM_MIB`), neither below the default
+they raise. Limits are checked when the sandbox is created and again at every launch, since the driver's sizing
+configuration can change while a sandbox exists. The launched mode does not take the maximums.

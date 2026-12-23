@@ -356,6 +356,16 @@ pub struct Args {
         default_value_t = openshell_driver_vm::sandbox_storage::DEFAULT_MAX_FILES_BYTES
     )]
     files_max_bytes: u64,
+
+    /// Most virtual CPUs a sandbox may request with `cpu_limit`. Unset, a
+    /// sandbox may not ask for more than `--vcpus`.
+    #[arg(long, env = "OPENSHELL_VM_MAX_VCPUS")]
+    max_vcpus: Option<u8>,
+
+    /// Most memory, in MiB, a sandbox may request with `memory_limit`. Unset, a
+    /// sandbox may not ask for more than `--mem-mib`.
+    #[arg(long, env = "OPENSHELL_VM_MAX_MEM_MIB")]
+    max_mem_mib: Option<u32>,
 }
 
 impl Args {
@@ -407,6 +417,8 @@ impl Args {
             krun_log_level: self.krun_log_level,
             vcpus: self.vcpus,
             mem_mib: self.mem_mib,
+            max_vcpus: self.max_vcpus,
+            max_mem_mib: self.max_mem_mib,
             overlay_disk_mib: self.overlay_disk_mib,
             guest_tls_ca: self.guest_tls_ca.clone(),
             guest_tls_cert: self.guest_tls_cert.clone(),

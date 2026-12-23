@@ -243,6 +243,8 @@ fn driver_config(
         krun_log_level: settings.krun_log_level,
         vcpus: settings.vcpus,
         mem_mib: settings.mem_mib,
+        max_vcpus: None,
+        max_mem_mib: None,
         overlay_disk_mib: settings.overlay_disk_mib,
         sandbox_storage: openshell_driver_vm::sandbox_storage::SandboxStorageConfig::default(),
         guest_tls_ca: gateway.tls_ca_path.clone(),
